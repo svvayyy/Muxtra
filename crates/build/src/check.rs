@@ -150,6 +150,9 @@ pub fn probe_script(manifest: &Manifest) -> String {
             crate::quote(&pkg)
         ));
     }
+    // A missing optional tool (like Node on the base starter) leaves the
+    // last test false. That is a fact, not a failed probe.
+    s.push_str("exit 0\n");
     s
 }
 
@@ -597,6 +600,14 @@ mod tests {
             sftp: true,
             real: false,
         }
+    }
+
+    #[test]
+    fn probe_succeeds_without_optional_tools() {
+        let m = Manifest::parse(include_str!("../../../starters/base.toml")).unwrap();
+        let script = probe_script(&m);
+        assert!(script.contains("command -v node"));
+        assert!(script.ends_with("exit 0\n"));
     }
 
     #[test]
