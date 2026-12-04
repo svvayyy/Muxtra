@@ -13,7 +13,8 @@ A Linux base for Intel Macs, built for AI agents. A `muxtra.toml` manifest descr
 | `crates/manifest` | Reads and checks `muxtra.toml`. No disk or network access. |
 | `crates/build` | Turns a manifest into settings for the builder VM, and reads its progress back. No disk or network access. |
 | `crates/build/assets/builder.sh` | Runs inside the hidden Debian VM and writes the disk image. Its `MUXTRA-STEP` markers are read by the CLI. |
-| `crates/cli` | The `muxtra` command: `new`, `build`, `check`, `poof` (quiet alias `flash`), `passwd`, `wifi`, `tailscale login`, `claude login`, `codex login` |
+| `crates/build/assets/muxtra-slot` | Runs on the Mac: installs updates into the other system slot, keeps one boot entry per slot, and decides at boot whether an update works. |
+| `crates/cli` | The `muxtra` command: `new`, `build`, `check`, `poof` (quiet alias `flash`), `update`, `passwd`, `wifi`, `tailscale login`, `claude login`, `codex login` |
 | `starters/` | Ready-made manifests that `muxtra new` copies. `agent` is the default, and `base` is just the Muxtra base. |
 | `site/`, `site-src/` | muxtra.dev, deployed by GitHub Pages. Run `scripts/build-site.sh` after changing either. |
 | `third_party/` | Vendored code with its own license. Do not edit without updating its README. |
@@ -30,6 +31,8 @@ cargo test
 All three must pass. CI runs them on Linux and macOS.
 
 `muxtra build` itself needs QEMU and a few minutes, so CI does not run it. After changing `builder.sh` or the build command, run a real build and boot the image (see `muxtra check`) before committing.
+
+After changing `muxtra-slot` or the boot setup, also run `scripts/test-rollback.sh build/<name>.img`. It boots a copy of the image and proves that a good update stays and that broken ones go back. It takes about 40 minutes on Apple Silicon.
 
 ## Rules
 

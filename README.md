@@ -12,6 +12,7 @@ Muxtra handles the hard part of running Linux on a Mac (drivers, firmware, and m
 - `muxtra build` turns it into a Debian system image in a hidden builder VM.
 - `muxtra check` boots the image in a virtual Mac and reports what works in plain English. `muxtra check --real` runs the same report on the real Mac over SSH.
 - `muxtra poof` puts the image on a USB stick for the Mac to boot from.
+- `muxtra update` sends a new build to a Mac that already runs Muxtra, over SSH. It goes into the system slot that is not running and gets three tries to start. If it never comes up, the Mac goes back to the slot that worked, on its own. Tested in a virtual Mac, not on a real one yet.
 - `muxtra wifi` saves Wi-Fi networks (only the derived key is stored), and `muxtra tailscale login` signs the Mac in to Tailscale with a link.
 - The default `agent` starter installs Claude Code and Codex. `muxtra claude login` and `muxtra codex login` sign them in to your account with a link, with no API keys stored anywhere.
 - Every command has a plain mode for agents, and `--json` where it reports results.
@@ -32,7 +33,8 @@ Tested on real hardware, booting from USB and joining Wi-Fi on their own:
 ## Not yet
 
 - Apple Silicon support. It is planned after the Intel release.
-- T2 Macs, installing to the Mac's internal drive, and A/B rollback.
+- T2 Macs, and installing to the Mac's internal drive.
+- Updates on a USB stick: an 8 GB stick only has room for one system slot, so it cannot take updates.
 - Releases, installers, or images you can download.
 
 ## License
