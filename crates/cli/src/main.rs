@@ -18,6 +18,7 @@ mod prompt;
 mod remote;
 mod style;
 mod tailscale;
+mod update;
 mod wifi;
 
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
@@ -48,6 +49,8 @@ enum Command {
     /// Put Muxtra on a Mac, over a USB stick or a cable
     #[command(alias = "flash")]
     Poof(poof::PoofArgs),
+    /// Send a new build to a Mac that runs Muxtra; it goes back if it fails
+    Update(update::UpdateArgs),
     /// The admin step of poof that writes the drive
     #[command(name = "poof-write", hide = true)]
     PoofWrite(poof::PoofWriteArgs),
@@ -109,6 +112,7 @@ fn main() -> ExitCode {
         Command::Build(args) => build::run(args),
         Command::Check(args) => check::run(args),
         Command::Poof(args) => poof::run(args),
+        Command::Update(args) => update::run(args),
         Command::PoofWrite(args) => poof::write(args),
     };
     match result {
