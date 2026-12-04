@@ -1,0 +1,292 @@
+#!/bin/bash
+# muxtra-slot: the two system slots (A and B) on a Muxtra Mac.
+#
+# The drive has two system partitions, muxtra-root-a and muxtra-root-b.
+# The Mac runs one of them. An update is written into the other one and
+# gets three tries to start:
+#
+#  - systemd-boot counts the tries in the boot entry's file name
+#    (muxtra-b+3.conf, then muxtra-b+2-1.conf, ...).
+#  - A start counts as good once muxtra-health.service passes (SSH is up).
+#    systemd-bless-boot then drops the counter, and the new slot stays.
+#  - A start that panics, hangs, or fails the health check restarts the Mac.
+#    After three failed tries systemd-boot sorts the new slot last, so the
+#    Mac starts the old slot again on its own.
+#
+# Each slot has exactly one boot entry, loader/entries/muxtra-<slot>.conf,
+# with its kernel in /muxtra-<slot>/ on the boot partition. The entry's
+# sort-key says which slot is preferred: muxtra-1 before muxtra-2.
+#
+# Usage:
+#   muxtra-slot status
+#   muxtra-slot install --size BYTES --sha256 HEX < root.img
+#   muxtra-slot refresh [--root DIR] [--without KERNEL_VERSION]
+#   muxtra-slot health
+#   muxtra-slot give-up
+
+set -euo pipefail
+shopt -s nullglob
+
+ESP=/boot/efi
+ENTRIES=$ESP/loader/entries
+TRIES=3
+UPDATE_MNT=/run/muxtra-update
+BLESS=/usr/lib/systemd/systemd-bless-boot
+
+# Kept from the running system when an update is installed, so the Mac
+# keeps its identity, its SSH host keys and its Tailscale sign-in.
+KEEP=(/etc/machine-id /etc/ssh/ssh_host_* /var/lib/tailscale)
+# Merged: the update's own files win, the running system fills in the rest
+# (Wi-Fi networks saved on the Mac itself).
+MERGE=(/var/lib/iwd)
+
+die() { echo "$*" >&2; exit 1; }
+need_root() { [ "$(id -u)" = 0 ] || die "muxtra-slot $1 needs root. Run it with sudo."; }
+
+# The slot a root= argument points at: a or b.
+slot_in() {
+  local word
+  for word in $(cat "$1" 2>/dev/null); do
+    case "$word" in
+      root=PARTLABEL=muxtra-root-a) echo a; return ;;
+      root=PARTLABEL=muxtra-root-b) echo b; return ;;
+    esac
+  done
+  return 1
+}
+running_slot() { slot_in /proc/cmdline || die "This system was not started from a Muxtra system slot."; }
+other_slot() { [ "$1" = a ] && echo b || echo a; }
+upper() { tr '[:lower:]' '[:upper:]' <<<"$1"; }
+
+# This slot's boot entry file, with or without a try counter. Empty if none.
+entry_file() {
+  local f
+  for f in "$ENTRIES/muxtra-$1.conf" "$ENTRIES"/muxtra-"$1"+*.conf; do
+    [ -e "$f" ] || continue
+    echo "$f"
+    return
+  done
+}
+
+# good, bad, indeterminate (on a trial start) or clean (no counter).
+bless_status() {
+  local s
+  s="$("$BLESS" status 2>/dev/null)" || s=clean
+  echo "$s"
+}
+on_trial() { [ "$(bless_status)" = indeterminate ]; }
+
+# Newest kernel in a root that has both its image and its initrd.
+newest_kernel() {
+  local root="$1" without="${2:-}" k v
+  for k in "$root"/boot/vmlinuz-*; do
+    v="${k##*/vmlinuz-}"
+    [ "$v" = "$without" ] && continue
+    [ -e "$root/boot/initrd.img-$v" ] && echo "$v"
+  done | sort -V | tail -n 1
+}
+
+# Copies a root's kernel to the boot partition and writes its slot's entry.
+#   write_entry ROOT SLOT VERSION NAME RANK
+# NAME is the entry file name; RANK is the sort-key.
+write_entry() {
+  local root="$1" slot="$2" version="$3" name="$4" rank="$5"
+  local dir="$ESP/muxtra-$slot" options
+  options="$(tr -s '[:space:]' ' ' <"$root/etc/kernel/cmdline")"
+  [ "$(slot_in "$root/etc/kernel/cmdline")" = "$slot" ] \
+    || die "The kernel settings of slot $(upper "$slot") point at the wrong slot."
+  install -d "$dir" "$ENTRIES"
+  cp "$root/boot/vmlinuz-$version" "$dir/linux.new"
+  cp "$root/boot/initrd.img-$version" "$dir/initrd.new"
+  sync -f "$dir/linux.new"
+  mv -f "$dir/linux.new" "$dir/linux"
+  mv -f "$dir/initrd.new" "$dir/initrd"
+  cat >"$ENTRIES/.muxtra-$slot.new" <<EOF
+title    Muxtra, slot $(upper "$slot")
+sort-key $rank
+version  $version
+options  ${options% }
+linux    /muxtra-$slot/linux
+initrd   /muxtra-$slot/initrd
+EOF
+  sync -f "$ENTRIES/.muxtra-$slot.new"
+  mv -f "$ENTRIES/.muxtra-$slot.new" "$ENTRIES/$name"
+}
+
+# muxtra-slot refresh: after a kernel update, point this slot's entry at
+# the newest kernel. Run by kernel-install, and by the builder.
+cmd_refresh() {
+  local root=/ without="" slot version current name rank
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --root) root="$2"; shift 2 ;;
+      --without) without="$2"; shift 2 ;;
+      *) shift ;;
+    esac
+  done
+  need_root refresh
+  slot="$(slot_in "$root/etc/kernel/cmdline")" \
+    || die "$root/etc/kernel/cmdline does not say which system slot this is."
+  version="$(newest_kernel "$root" "$without")"
+  [ -n "$version" ] || { echo "No complete kernel yet, so the boot entry was left alone."; return 0; }
+  current="$(entry_file "$slot")"
+  if [ -n "$current" ]; then
+    name="${current##*/}"
+    rank="$(awk '$1 == "sort-key" { print $2 }' "$current")"
+  fi
+  write_entry "$root" "$slot" "$version" "${name:-muxtra-$slot.conf}" "${rank:-muxtra-1}"
+  echo "Slot $(upper "$slot") starts Linux $version."
+}
+
+# Copies KEEP and MERGE from the running system into a new root.
+carry_state() {
+  local new="$1" path
+  for path in "${KEEP[@]}"; do
+    [ -e "$path" ] || continue
+    rm -rf "${new:?}$path"
+    install -d "$new$(dirname "$path")"
+    cp -a "$path" "$new$path"
+  done
+  for path in "${MERGE[@]}"; do
+    [ -d "$path" ] || continue
+    install -d -m 0700 "$new$path"
+    cp -a -n "$path/." "$new$path/"
+  done
+}
+
+# muxtra-slot install: writes an update into the other slot and gives it
+# three tries. stdin is the raw system partition of a built image.
+cmd_install() {
+  local size="" sha="" cur new part part_bytes got rank_file version
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --size) size="$2"; shift 2 ;;
+      --sha256) sha="$2"; shift 2 ;;
+      *) die "muxtra-slot install does not know \"$1\"." ;;
+    esac
+  done
+  need_root install
+  [[ "$size" =~ ^[0-9]+$ ]] && [[ "$sha" =~ ^[0-9a-f]{64}$ ]] \
+    || die "muxtra-slot install needs --size and --sha256 for the update it reads."
+  cur="$(running_slot)"
+  new="$(other_slot "$cur")"
+  part="/dev/disk/by-partlabel/muxtra-root-$new"
+  [ -b "$part" ] || die "This drive has no slot $(upper "$new"), so it cannot take updates. It was too small for two system slots when Muxtra was put on it."
+  [ -n "$(entry_file "$cur")" ] \
+    || die "Slot $(upper "$cur") has no Muxtra boot entry, so an update could not fall back to it. Run \`sudo muxtra-slot refresh\` first."
+  if on_trial; then
+    die "This Mac is still on the first start of its last update. Wait a minute until it finishes, then try again."
+  fi
+  part_bytes="$(blockdev --getsize64 "$part")"
+  [ "$size" -le "$part_bytes" ] \
+    || die "The update is $((size / 1048576)) MB, more than slot $(upper "$new") holds ($((part_bytes / 1048576)) MB)."
+  ! mountpoint -q "$UPDATE_MNT" || die "Another update is being installed right now."
+
+  # The other slot cannot be started while it is half written.
+  rm -f "$ENTRIES/muxtra-$new.conf" "$ENTRIES"/muxtra-"$new"+*.conf
+  echo "Writing the update to slot $(upper "$new")..."
+  head -c "$size" | dd of="$part" bs=4M iflag=fullblock conv=fsync status=none
+  echo "Checking what was written..."
+  got="$(head -c "$size" "$part" | sha256sum | cut -d' ' -f1)"
+  [ "$got" = "$sha" ] || die "Slot $(upper "$new") does not match the update (it may have been cut off on the way). Nothing changed: the Mac still starts slot $(upper "$cur")."
+
+  e2fsck -f -y "$part" >/dev/null 2>&1 || [ $? -le 1 ] \
+    || die "The update's file system has errors. Nothing changed: the Mac still starts slot $(upper "$cur")."
+  tune2fs -L "muxtra-root-$new" -U random "$part" >/dev/null
+  resize2fs "$part" >/dev/null 2>&1 || true
+
+  install -d "$UPDATE_MNT"
+  mount "$part" "$UPDATE_MNT"
+  trap 'umount "$UPDATE_MNT" 2>/dev/null || true' EXIT
+  [ -f "$UPDATE_MNT/etc/kernel/cmdline" ] && [ -x "$UPDATE_MNT/usr/sbin/muxtra-slot" ] \
+    || die "The update is not a Muxtra system, so it was not installed."
+  sed -i -E "s/root=PARTLABEL=muxtra-root-[ab]/root=PARTLABEL=muxtra-root-$new/" "$UPDATE_MNT/etc/kernel/cmdline"
+  carry_state "$UPDATE_MNT"
+  version="$(newest_kernel "$UPDATE_MNT")"
+  [ -n "$version" ] || die "The update has no kernel, so it was not installed."
+
+  # The update goes first, with three tries; the running slot comes second.
+  write_entry "$UPDATE_MNT" "$new" "$version" "muxtra-$new+$TRIES.conf" muxtra-1
+  rank_file="$(entry_file "$cur")"
+  sed -i -E 's/^sort-key .*/sort-key muxtra-2/' "$rank_file"
+  sync
+  umount "$UPDATE_MNT"
+  trap - EXIT
+  echo "Slot $(upper "$new") is ready with Linux $version. Restart to start it."
+  echo "If it does not start $TRIES times in a row, the Mac goes back to slot $(upper "$cur") on its own."
+}
+
+# One line about a slot's entry.
+describe() {
+  local slot="$1" file name left version
+  file="$(entry_file "$slot")"
+  if [ -z "$file" ]; then
+    if [ -b "/dev/disk/by-partlabel/muxtra-root-$slot" ]; then
+      echo "Slot $(upper "$slot"): empty"
+    else
+      echo "Slot $(upper "$slot"): not on this drive (it was too small)"
+    fi
+    return
+  fi
+  name="${file##*/}"
+  version="$(awk '$1 == "version" { print $2 }' "$file")"
+  case "$name" in
+    *+0-*.conf|*+0.conf) echo "Slot $(upper "$slot"): Linux $version, did not start after its update, so the Mac went back" ;;
+    *+*.conf)
+      left="${name#*+}"; left="${left%%[-.]*}"
+      echo "Slot $(upper "$slot"): Linux $version, new update, $left of $TRIES tries left" ;;
+    *) echo "Slot $(upper "$slot"): Linux $version, works" ;;
+  esac
+}
+
+cmd_status() {
+  local cur
+  cur="$(running_slot)"
+  if on_trial; then
+    echo "Running slot $(upper "$cur"), on the first start of an update (not confirmed yet)."
+  else
+    echo "Running slot $(upper "$cur")."
+  fi
+  describe a
+  describe b
+}
+
+# muxtra-slot health: run by muxtra-health.service before
+# boot-complete.target. Passing it is what makes a new update stay.
+cmd_health() {
+  local problem=""
+  # Muxtra sets up SSH with this file. If it is there, SSH has to run.
+  if [ -e /etc/ssh/sshd_config.d/muxtra.conf ] && ! systemctl -q is-active ssh.service; then
+    problem="SSH did not start"
+  elif ! mountpoint -q /home; then
+    problem="The home partition is not mounted"
+  fi
+  if [ -z "$problem" ]; then
+    echo "Slot $(upper "$(running_slot)") works."
+    return 0
+  fi
+  echo "$problem." >&2
+  if on_trial; then
+    echo "This is the first start of an update, so the Mac restarts: to try again, or to go back to the other slot." >&2
+    systemctl --no-block reboot
+  fi
+  return 1
+}
+
+# muxtra-slot give-up: a trial start that hangs or lands in the emergency
+# shell restarts the Mac, so the try is used up instead of stuck.
+cmd_give_up() {
+  on_trial || return 0
+  systemctl -q is-active boot-complete.target && return 0
+  echo "The first start of this update did not finish. Restarting." >&2
+  systemctl --no-block reboot || reboot -f
+}
+
+case "${1:-}" in
+  status) shift; cmd_status "$@" ;;
+  install) shift; cmd_install "$@" ;;
+  refresh) shift; cmd_refresh "$@" ;;
+  health) shift; cmd_health "$@" ;;
+  give-up) shift; cmd_give_up "$@" ;;
+  *) die "Usage: muxtra-slot status | install --size BYTES --sha256 HEX | refresh | health | give-up" ;;
+esac

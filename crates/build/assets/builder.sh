@@ -403,8 +403,79 @@ done
 
 # ---------------------------------------------------------------------------
 step 6 "Installing the bootloader"
+# Two system slots, A and B: an update goes into the slot that is not
+# running and gets three tries before the Mac goes back. See muxtra-slot.
+install -m 0755 "$here/muxtra-slot" "$TARGET/usr/sbin/muxtra-slot"
+# kernel-install keeps one entry per slot instead of one per kernel.
+install -d "$TARGET/etc/kernel/install.d"
+echo layout=other > "$TARGET/etc/kernel/install.conf"
+cat > "$TARGET/etc/kernel/install.d/90-muxtra-slot.install" <<'EOF'
+#!/bin/sh
+# Muxtra keeps one boot entry per system slot, pointing at its newest kernel.
+case "$1" in
+  add) exec /usr/sbin/muxtra-slot refresh ;;
+  remove) exec /usr/sbin/muxtra-slot refresh --without "$2" ;;
+esac
+EOF
+chmod 0755 "$TARGET/etc/kernel/install.d/90-muxtra-slot.install"
+# On the tries of an update (and only then), boot-complete.target needs
+# this check to pass before the update counts as working.
+cat > "$TARGET/etc/systemd/system/muxtra-health.service" <<'EOF'
+[Unit]
+Description=Check that this Muxtra system slot works
+After=ssh.service local-fs.target
+Before=boot-complete.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/muxtra-slot health
+
+[Install]
+RequiredBy=boot-complete.target
+EOF
+# A try that hangs, or lands in the emergency shell, restarts the Mac.
+cat > "$TARGET/etc/systemd/system/muxtra-trial-watch.service" <<'EOF'
+[Unit]
+Description=Restart if the first start of an update is stuck
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/muxtra-slot give-up
+EOF
+cat > "$TARGET/etc/systemd/system/muxtra-trial-watch.timer" <<'EOF'
+[Unit]
+Description=Restart if the first start of an update is stuck
+
+[Timer]
+OnBootSec=10min
+
+[Install]
+WantedBy=timers.target
+EOF
+for unit in emergency rescue; do
+  install -d "$TARGET/etc/systemd/system/$unit.service.d"
+  printf '[Service]\nExecStartPre=-/usr/sbin/muxtra-slot give-up\n' \
+    > "$TARGET/etc/systemd/system/$unit.service.d/muxtra-slot.conf"
+done
+in_target systemctl enable muxtra-health.service muxtra-trial-watch.timer >/dev/null
+# Without its init program, Debian's initramfs starts a bare shell and
+# waits there forever. Panic instead, so the Mac restarts (panic=10).
+install -d "$TARGET/etc/initramfs-tools/scripts/init-bottom"
+cat > "$TARGET/etc/initramfs-tools/scripts/init-bottom/muxtra-init" <<'EOF'
+#!/bin/sh
+case "$1" in prereqs) exit 0 ;; esac
+. /scripts/functions
+# /sbin/init is a link to an absolute path, so test the link itself.
+[ -L "${rootmnt:?}/sbin/init" ] || [ -e "${rootmnt}/sbin/init" ] && exit 0
+panic "This system slot has no /sbin/init, so it cannot start."
+EOF
+chmod 0755 "$TARGET/etc/initramfs-tools/scripts/init-bottom/muxtra-init"
+
 # Text console on screen and on the serial port, which `muxtra check` reads.
-cmdline="root=PARTLABEL=muxtra-root-a rw quiet console=tty0 console=ttyS0,115200"
+# panic=10: a kernel that cannot start restarts after 10 seconds instead of
+# stopping, so a broken update uses up its tries.
+cmdline="root=PARTLABEL=muxtra-root-a rw quiet panic=10 console=tty0 console=ttyS0,115200"
 if [ "$WITH_WIFI" = 1 ] && [ -n "$WIFI_COUNTRY" ]; then
   # Wi-Fi rules for this country. Some Broadcom chips (2016 MacBook Pro)
   # fail to connect under the default worldwide rules.
@@ -414,12 +485,11 @@ if [ -n "$KERNEL_ARGS" ]; then
   cmdline="$cmdline $KERNEL_ARGS"
 fi
 echo "$cmdline" > "$TARGET/etc/kernel/cmdline"
-echo muxtra > "$TARGET/etc/kernel/entry-token"
 if [ ${#EARLY_MODULES[@]} -gt 0 ]; then
   # Load these drivers before the login prompt (the built-in keyboard).
   printf '%s\n' "${EARLY_MODULES[@]}" >> "$TARGET/etc/initramfs-tools/modules"
-  in_target update-initramfs -u -k all >/dev/null
 fi
+in_target update-initramfs -u -k all >/dev/null
 # Hide the builder's own firmware so nothing tries to change its boot
 # settings: swap in an empty /sys while systemd-boot installs. The Mac
 # finds systemd-boot at the standard EFI/BOOT/BOOTX64.EFI path anyway.
@@ -429,11 +499,9 @@ apt_target install -y -qq systemd-boot >/dev/null
 in_target bootctl install --no-variables --esp-path=/boot/efi >/dev/null
 umount "$TARGET/sys"
 mount -t sysfs sys "$TARGET/sys"
-for kernel in "$TARGET"/boot/vmlinuz-*; do
-  version="${kernel##*/vmlinuz-}"
-  in_target kernel-install add "$version" "/boot/vmlinuz-$version" "/boot/initrd.img-$version"
-done
-ls "$TARGET"/boot/efi/muxtra/*/linux >/dev/null || { echo "The kernel did not reach the EFI partition." >&2; exit 1; }
+in_target muxtra-slot refresh >/dev/null
+[ -s "$TARGET/boot/efi/muxtra-a/linux" ] && [ -s "$TARGET/boot/efi/loader/entries/muxtra-a.conf" ] \
+  || { echo "The kernel did not reach the EFI partition." >&2; exit 1; }
 
 # ---------------------------------------------------------------------------
 step 7 "Cleaning up"

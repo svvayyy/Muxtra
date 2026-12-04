@@ -18,6 +18,10 @@ pub mod wifi;
 /// The script that runs inside the builder VM.
 pub const BUILDER_SH: &str = include_str!("../assets/builder.sh");
 
+/// The Mac's own tool for its two system slots, installed by the builder
+/// as /usr/sbin/muxtra-slot.
+pub const MUXTRA_SLOT: &str = include_str!("../assets/muxtra-slot");
+
 /// Size of each system slot (A and B) on the disk image.
 pub const ROOT_SIZE: &str = "4G";
 
@@ -312,6 +316,7 @@ pub fn fingerprint(plan: &Plan) -> String {
     for part in [
         plan.config_sh.as_bytes(),
         BUILDER_SH.as_bytes(),
+        MUXTRA_SLOT.as_bytes(),
         &IMAGE_BYTES.to_le_bytes(),
     ] {
         for byte in part {
@@ -377,7 +382,7 @@ fn quote_list(items: &[String]) -> String {
     items.iter().map(|i| quote(i)).collect::<Vec<_>>().join(" ")
 }
 
-/// cloud-init `user-data` that writes both scripts and runs the build,
+/// cloud-init `user-data` that writes the scripts and runs the build,
 /// then powers the builder off. The result goes to the serial console as
 /// `MUXTRA-RESULT <exit code>`.
 pub fn user_data(config_sh: &str) -> String {
@@ -392,11 +397,16 @@ write_files:
     permissions: "0600"
     encoding: b64
     content: {}
+  - path: /root/muxtra/muxtra-slot
+    permissions: "0755"
+    encoding: b64
+    content: {}
 runcmd:
   - [bash, -c, "/root/muxtra/builder.sh 2>&1 | tee /dev/console; echo MUXTRA-RESULT ${{PIPESTATUS[0]}} > /dev/console; sync; poweroff"]
 "#,
         base64(BUILDER_SH.as_bytes()),
-        base64(config_sh.as_bytes())
+        base64(config_sh.as_bytes()),
+        base64(MUXTRA_SLOT.as_bytes())
     )
 }
 
@@ -682,11 +692,12 @@ mod tests {
     }
 
     #[test]
-    fn user_data_carries_both_scripts() {
+    fn user_data_carries_the_scripts() {
         let ud = user_data("HOST_NAME='x'\n");
         assert!(ud.starts_with("#cloud-config\n"));
         assert!(ud.contains(&base64(BUILDER_SH.as_bytes())));
         assert!(ud.contains(&base64(b"HOST_NAME='x'\n")));
+        assert!(ud.contains(&base64(MUXTRA_SLOT.as_bytes())));
         assert!(ud.contains("MUXTRA-RESULT ${PIPESTATUS[0]}"));
     }
 
