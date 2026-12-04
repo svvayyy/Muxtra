@@ -47,6 +47,8 @@ const BASE_PACKAGES: &[&str] = &[
     "sudo",
     "linux-image-amd64",
     "initramfs-tools",
+    // fsck for the ext4 partitions at boot, and for muxtra-slot updates.
+    "e2fsprogs",
     "systemd-resolved",
     "avahi-daemon",
     "libnss-mdns",
