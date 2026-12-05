@@ -23,6 +23,7 @@
 #   muxtra-slot refresh [--root DIR] [--without KERNEL_VERSION]
 #   muxtra-slot health
 #   muxtra-slot give-up
+#   muxtra-slot boot-next
 
 set -euo pipefail
 shopt -s nullglob
@@ -234,6 +235,9 @@ cmd_install() {
   sync
   umount "$UPDATE_MNT"
   trap - EXIT
+  # The Mac may normally start another drive (Muxtra on a USB drive, macOS
+  # inside). Ask the firmware to start this drive once, for the update.
+  cmd_boot_next >/dev/null 2>&1 || true
   echo "Slot $(upper "$new") is ready with Linux $version. Restart to start it."
   echo "If it does not start $TRIES times in a row, the Mac goes back to slot $(upper "$cur") on its own."
 }
@@ -304,11 +308,79 @@ cmd_give_up() {
   systemctl --no-block reboot || reboot -f
 }
 
+# --- UEFI boot entries -------------------------------------------------------
+EFI_GLOBAL=8be4df61-93ca-11d2-aa0d-00e098032b8c
+EFIVARS=/sys/firmware/efi/efivars
+
+# Little-endian hex of value $1, $2 bytes long.
+le_hex() {
+  local i out=""
+  for ((i = 0; i < $2; i++)); do out+="$(printf %02x $((($1 >> (8 * i)) & 255)))"; done
+  echo "$out"
+}
+utf16_hex() {
+  local i out=""
+  for ((i = 0; i < ${#1}; i++)); do out+="$(printf %02x "'${1:i:1}")00"; done
+  echo "${out}0000"
+}
+# A GUID as it is stored on disk (first three parts little-endian).
+guid_hex() {
+  local g="${1//-/}"
+  echo "${g:6:2}${g:4:2}${g:2:2}${g:0:2}${g:10:2}${g:8:2}${g:14:2}${g:12:2}${g:16:16}"
+}
+hex_to_file() {
+  printf "$(sed 's/../\\x&/g' <<<"$1")" >"$2"
+}
+var_hex() { od -An -v -tx1 <"$1" | tr -d ' \n'; }
+
+# The boot entry for this drive's boot partition: HD(...)/\EFI\BOOT\BOOTX64.EFI.
+esp_load_option() {
+  local dev name sys partuuid fp path
+  dev="$(readlink -f "$(findmnt -no SOURCE "$ESP")")"
+  name="${dev##*/}"
+  sys="/sys/class/block/$name"
+  partuuid="$(blkid -s PARTUUID -o value "$dev")"
+  [ -n "$partuuid" ] || return 1
+  fp="04012a00$(le_hex "$(cat "$sys/partition")" 4)$(le_hex "$(cat "$sys/start")" 8)$(le_hex "$(cat "$sys/size")" 8)$(guid_hex "$partuuid")0202"
+  path="$(utf16_hex '\EFI\BOOT\BOOTX64.EFI')"
+  fp+="0404$(le_hex $((4 + ${#path} / 2)) 2)${path}7fff0400"
+  echo "$(le_hex 1 4)$(le_hex $((${#fp} / 2)) 2)$(utf16_hex Muxtra)${fp}"
+}
+
+# muxtra-slot boot-next: the firmware starts this drive at the next restart
+# only. Reuses one boot entry for this drive, and never changes BootOrder.
+cmd_boot_next() {
+  need_root boot-next
+  [ -d "$EFIVARS" ] || die "This Mac did not start through UEFI, so it has no boot entries to set."
+  local want f num=""
+  want="$(esp_load_option)" || die "Could not read this drive's boot partition."
+  for f in "$EFIVARS"/Boot[0-9A-F][0-9A-F][0-9A-F][0-9A-F]-$EFI_GLOBAL; do
+    [ -e "$f" ] || continue
+    if [ "$(var_hex "$f" | cut -c9-)" = "$want" ]; then
+      num="${f##*/Boot}"; num="${num%%-*}"
+      break
+    fi
+  done
+  if [ -z "$num" ]; then
+    local n
+    for ((n = 0x90; n <= 0xff; n++)); do
+      num="$(printf %04X "$n")"
+      [ -e "$EFIVARS/Boot$num-$EFI_GLOBAL" ] || break
+    done
+    hex_to_file "07000000$want" "$EFIVARS/Boot$num-$EFI_GLOBAL"
+  fi
+  f="$EFIVARS/BootNext-$EFI_GLOBAL"
+  [ -e "$f" ] && chattr -i "$f" 2>/dev/null
+  hex_to_file "07000000$(le_hex $((16#$num)) 2)" "$f"
+  echo "The Mac starts this drive at its next restart (boot entry $num)."
+}
+
 case "${1:-}" in
   status) shift; cmd_status "$@" ;;
   install) shift; cmd_install "$@" ;;
   refresh) shift; cmd_refresh "$@" ;;
   health) shift; cmd_health "$@" ;;
   give-up) shift; cmd_give_up "$@" ;;
-  *) die "Usage: muxtra-slot status | install --size BYTES --sha256 HEX | refresh | health | give-up" ;;
+  boot-next) shift; cmd_boot_next "$@" ;;
+  *) die "Usage: muxtra-slot status | install --size BYTES --sha256 HEX | refresh | health | give-up | boot-next" ;;
 esac
