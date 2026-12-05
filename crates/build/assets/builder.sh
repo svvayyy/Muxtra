@@ -200,11 +200,82 @@ cat > "$TARGET/etc/hosts" <<EOF
 ::1 localhost ip6-localhost ip6-loopback
 EOF
 cat > "$TARGET/etc/fstab" <<'EOF'
-# The root slot (A or B) comes from the kernel command line.
-PARTLABEL=muxtra-efi   /boot/efi  vfat  umask=0077          0 2
+# The root slot (A or B) comes from the kernel command line. /dev/muxtra/
+# only holds partitions of the drive this Mac started from (see
+# /etc/udev/rules.d/61-muxtra.rules).
+/dev/muxtra/muxtra-efi   /boot/efi  vfat  umask=0077          0 2
 # x-systemd.growfs: home grows to fill whatever drive Muxtra lands on.
-PARTLABEL=muxtra-home  /home      ext4  defaults,noatime,x-systemd.growfs  0 2
+/dev/muxtra/muxtra-home  /home      ext4  defaults,noatime,x-systemd.growfs  0 2
 EOF
+
+# More than one Muxtra drive can be plugged in at once (a USB stick next
+# to an installed drive), with the same partition names. Everything comes
+# from the drive the Mac started from: systemd-boot tells the initramfs
+# which boot partition it used, the initramfs picks root on that drive and
+# notes the drive in /run/muxtra/boot-disk, and udev links that drive's
+# partitions into /dev/muxtra/.
+install -d "$TARGET/usr/lib/muxtra" "$TARGET/etc/udev/rules.d" \
+  "$TARGET/etc/initramfs-tools/hooks" "$TARGET/etc/initramfs-tools/scripts/local-top"
+cat > "$TARGET/usr/lib/muxtra/on-boot-disk" <<'EOF'
+#!/bin/sh
+# For udev: succeeds if partition $1 is on the drive Muxtra started from,
+# or if that drive is not known.
+[ -r /run/muxtra/boot-disk ] || exit 0
+. /run/muxtra/boot-disk
+disk=$(readlink -f "/sys/class/block/$1/..")
+[ "${disk##*/}" = "$DISK" ]
+EOF
+chmod 0755 "$TARGET/usr/lib/muxtra/on-boot-disk"
+cat > "$TARGET/etc/udev/rules.d/61-muxtra.rules" <<'EOF'
+# /dev/muxtra/<name>: Muxtra's partitions on the drive this Mac started from.
+SUBSYSTEM=="block", ENV{DEVTYPE}=="partition", ENV{PARTNAME}=="muxtra-*", PROGRAM="/usr/lib/muxtra/on-boot-disk %k", SYMLINK+="muxtra/$env{PARTNAME}"
+EOF
+cat > "$TARGET/etc/initramfs-tools/hooks/muxtra-boot-disk" <<'EOF'
+#!/bin/sh
+case "$1" in prereqs) exit 0 ;; esac
+. /usr/share/initramfs-tools/hook-functions
+manual_add_modules efivarfs
+copy_exec /usr/bin/tr
+EOF
+chmod 0755 "$TARGET/etc/initramfs-tools/hooks/muxtra-boot-disk"
+cat > "$TARGET/etc/initramfs-tools/scripts/local-top/muxtra-boot-disk" <<'EOF'
+#!/bin/sh
+# Starts the system slot on the drive the Mac started from, not one on
+# another Muxtra drive that happens to be plugged in.
+case "$1" in prereqs) exit 0 ;; esac
+want="${ROOT#PARTLABEL=}"
+case "$want" in muxtra-root-a|muxtra-root-b) ;; *) exit 0 ;; esac
+vars=/sys/firmware/efi/efivars
+var="$vars/LoaderDevicePartUUID-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f"
+modprobe -q efivarfs 2>/dev/null
+[ -e "$var" ] || mount -t efivarfs efivarfs "$vars" 2>/dev/null
+[ -e "$var" ] || exit 0
+esp=$(tr -cd '0-9A-Fa-f-' < "$var" | tr 'A-F' 'a-f')
+[ -n "$esp" ] || exit 0
+# USB drives can take a few seconds to show up.
+i=0
+while [ ! -e "/dev/disk/by-partuuid/$esp" ] && [ $i -lt 30 ]; do
+  sleep 1
+  i=$((i + 1))
+done
+[ -e "/dev/disk/by-partuuid/$esp" ] || exit 0
+part=$(readlink -f "/dev/disk/by-partuuid/$esp")
+disk=$(readlink -f "/sys/class/block/${part##*/}/..")
+disk=${disk##*/}
+for p in /sys/class/block/"$disk"/"$disk"*; do
+  [ -r "$p/uevent" ] || continue
+  while IFS='=' read -r key value; do
+    if [ "$key" = PARTNAME ] && [ "$value" = "$want" ]; then
+      mkdir -p /run/muxtra
+      echo "DISK=$disk" > /run/muxtra/boot-disk
+      echo "ROOT=/dev/${p##*/}" >> /conf/param.conf
+      exit 0
+    fi
+  done < "$p/uevent"
+done
+exit 0
+EOF
+chmod 0755 "$TARGET/etc/initramfs-tools/scripts/local-top/muxtra-boot-disk"
 
 # The account.
 in_target useradd --create-home --shell /bin/bash --groups sudo "$USER_NAME"

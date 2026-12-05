@@ -55,6 +55,23 @@ slot_in() {
   return 1
 }
 running_slot() { slot_in /proc/cmdline || die "This system was not started from a Muxtra system slot."; }
+
+# The drive a mounted path lives on, like sdb.
+disk_of() {
+  local dev
+  dev="$(findmnt -no SOURCE "$1")" || return 1
+  lsblk -no PKNAME "$dev" | head -n 1
+}
+
+# A slot's partition on the drive this system runs from. Newer systems
+# link only their own drive's partitions into /dev/muxtra.
+slot_part() {
+  if [ -e /run/muxtra/boot-disk ] || [ -d /dev/muxtra ]; then
+    echo "/dev/muxtra/muxtra-root-$1"
+  else
+    echo "/dev/disk/by-partlabel/muxtra-root-$1"
+  fi
+}
 other_slot() { [ "$1" = a ] && echo b || echo a; }
 upper() { tr '[:lower:]' '[:upper:]' <<<"$1"; }
 
@@ -170,13 +187,18 @@ cmd_install() {
     || die "muxtra-slot install needs --size and --sha256 for the update it reads."
   cur="$(running_slot)"
   new="$(other_slot "$cur")"
-  part="/dev/disk/by-partlabel/muxtra-root-$new"
+  part="$(slot_part "$new")"
   [ -b "$part" ] || die "This drive has no slot $(upper "$new"), so it cannot take updates. It was too small for two system slots when Muxtra was put on it."
   [ -n "$(entry_file "$cur")" ] \
     || die "Slot $(upper "$cur") has no Muxtra boot entry, so an update could not fall back to it. Run \`sudo muxtra-slot refresh\` first."
   if on_trial; then
     die "This Mac is still on the first start of its last update. Wait a minute until it finishes, then try again."
   fi
+  # With two Muxtra drives plugged in, never write to the other one.
+  local root_disk
+  root_disk="$(disk_of /)"
+  [ "$(disk_of "$ESP")" = "$root_disk" ] && [ "$(lsblk -no PKNAME "$(readlink -f "$part")")" = "$root_disk" ] \
+    || die "Another Muxtra drive is plugged in and its partitions got mixed up with this one's. Unplug it, restart, and try again."
   part_bytes="$(blockdev --getsize64 "$part")"
   [ "$size" -le "$part_bytes" ] \
     || die "The update is $((size / 1048576)) MB, more than slot $(upper "$new") holds ($((part_bytes / 1048576)) MB)."
