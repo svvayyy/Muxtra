@@ -45,6 +45,13 @@ pub fn parse_status(text: &str) -> Option<Status> {
     })
 }
 
+/// Whether an SSH failure (as `remote::Mac::problem` words it) means a
+/// different system answered at the Mac's address. Both slots keep the
+/// same SSH host keys and accept the same keys.
+pub fn is_other_system(problem: &str) -> bool {
+    problem.contains("new SSH identity") || problem.contains("did not accept your SSH key")
+}
+
 /// The slot an update goes into while `running` runs.
 pub fn other(running: char) -> char {
     if running == 'A' { 'B' } else { 'A' }
@@ -121,6 +128,15 @@ mod tests {
         assert_eq!(s.running, 'A');
         assert!(s.confirming);
         assert!(parse_status("bash: muxtra-slot: command not found").is_none());
+    }
+
+    #[test]
+    fn notices_another_system() {
+        assert!(is_other_system(
+            "relic.local has a new SSH identity, which is normal after putting Muxtra on it again."
+        ));
+        assert!(is_other_system("relic.local did not accept your SSH key."));
+        assert!(!is_other_system("Could not reach relic.local."));
     }
 
     #[test]

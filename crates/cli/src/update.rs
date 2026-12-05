@@ -213,6 +213,13 @@ fn print_json(name: &str, result: &str, slot: char, before: char, started: Insta
     );
 }
 
+fn other_system(mac: &Mac) -> Failure {
+    Failure(format!(
+        "{} came back running a different system: the Mac started another drive. The update is still waiting in its slot with 3 tries. Restart the Mac holding Option and pick the Muxtra drive.",
+        mac.target
+    ))
+}
+
 fn read_head(image: &Path) -> Result<Vec<u8>, Failure> {
     let mut head = vec![0u8; 34 * SECTOR as usize];
     fs::File::open(image)
@@ -304,14 +311,22 @@ fn wait_for_restart(mac: &Mac, old_boot: &str) -> Result<slots::Status, Failure>
     let started = Instant::now();
     thread::sleep(Duration::from_secs(10));
     while started.elapsed() < RESTART_TIMEOUT {
-        if let Ok(boot) = mac.run("cat /proc/sys/kernel/random/boot_id", None)
-            && !boot.trim().is_empty()
-            && boot.trim() != old_boot
-            && let Ok(text) = mac.run("sudo -n muxtra-slot status 2>&1", None)
-            && let Some(status) = slots::parse_status(&text)
-            && !status.confirming
-        {
-            return Ok(status);
+        match mac.run("cat /proc/sys/kernel/random/boot_id", None) {
+            // Both slots keep the same SSH identity and keys, so a new
+            // identity or a refused key means another system answered.
+            Err(Failure(why)) if slots::is_other_system(&why) => {
+                return Err(other_system(mac));
+            }
+            Ok(boot) if !boot.trim().is_empty() && boot.trim() != old_boot => {
+                if let Ok(text) = mac.run("sudo -n muxtra-slot status 2>&1", None) {
+                    match slots::parse_status(&text) {
+                        Some(status) if !status.confirming => return Ok(status),
+                        Some(_) => {}
+                        None => return Err(other_system(mac)),
+                    }
+                }
+            }
+            _ => {}
         }
         thread::sleep(Duration::from_secs(5));
     }
