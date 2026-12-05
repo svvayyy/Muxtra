@@ -12,7 +12,7 @@ Muxtra handles the hard part of running Linux on a Mac (drivers, firmware, and m
 - `muxtra build` turns it into a Debian system image in a hidden builder VM.
 - `muxtra check` boots the image in a virtual Mac and reports what works in plain English. `muxtra check --real` runs the same report on the real Mac over SSH.
 - `muxtra poof` puts the image on a USB stick for the Mac to boot from.
-- `muxtra update` sends a new build to a Mac that already runs Muxtra, over SSH. It goes into the system slot that is not running and gets three tries to start. If it never comes up, the Mac goes back to the slot that worked, on its own. Tested in a virtual Mac, not on a real one yet.
+- `muxtra update` sends a new build to a Mac that already runs Muxtra, over SSH. It goes into the system slot that is not running and gets three tries to start. If it never comes up, the Mac goes back to the slot that worked, on its own. Home folders, Wi-Fi networks, the Tailscale sign-in and the Mac's SSH identity carry over.
 - `muxtra wifi` saves Wi-Fi networks (only the derived key is stored), and `muxtra tailscale login` signs the Mac in to Tailscale with a link.
 - The default `agent` starter installs Claude Code and Codex. `muxtra claude login` and `muxtra codex login` sign them in to your account with a link, with no API keys stored anywhere.
 - Every command has a plain mode for agents, and `--json` where it reports results.
@@ -20,7 +20,7 @@ Muxtra handles the hard part of running Linux on a Mac (drivers, firmware, and m
 Tested on real hardware, booting from USB and joining Wi-Fi on their own:
 
 - 15-inch MacBook Pro, 2016 (`MacBookPro13,3`, T1), also signed in to Tailscale
-- 21.5-inch iMac, Mid 2014 (`iMac14,4`, no T chip)
+- 21.5-inch iMac, Mid 2014 (`iMac14,4`, no T chip), also running from a 1 TB USB hard drive: every `muxtra check --real` row passed, `muxtra update` switched slots, and an update whose kernel could not start went back to the working slot after three tries
 
 ## Goals
 
@@ -35,6 +35,7 @@ Tested on real hardware, booting from USB and joining Wi-Fi on their own:
 - Apple Silicon support. It is planned after the Intel release.
 - T2 Macs, and installing to the Mac's internal drive.
 - Updates on a USB stick: an 8 GB stick only has room for one system slot, so it cannot take updates.
+- Rollback from an external drive that is not the Mac's startup disk. The first try of an update starts the Muxtra drive, but if it fails, the Mac starts its usual startup disk next. Make the Muxtra drive the startup disk to get automatic rollback.
 - Releases, installers, or images you can download.
 
 ## License
