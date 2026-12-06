@@ -33,7 +33,7 @@ All three must pass. CI runs them on Linux and macOS.
 
 `muxtra build` itself needs QEMU and a few minutes, so CI does not run it. After changing `builder.sh` or the build command, run a real build and boot the image (see `muxtra check`) before committing.
 
-After changing `muxtra-slot` or the boot setup, also run `scripts/test-rollback.sh build/<name>.img`. It boots a copy of the image and proves that a good update stays and that broken ones go back. It takes about 40 minutes on Apple Silicon. `scripts/test-two-drives.sh build/<name>.img` (about 3 minutes) proves that with two Muxtra drives plugged in, everything comes from the one the Mac started from. `scripts/test-unnamed-install.sh` (about 3 minutes) proves that a system whose partitions have no names, as an install from macOS leaves them, names them itself on first boot.
+After changing `muxtra-slot` or the boot setup, also run `scripts/test-rollback.sh build/<name>.img`. It boots a copy of the image and proves that a good update stays and that broken ones go back. It takes about 40 minutes on Apple Silicon. `scripts/test-two-drives.sh build/<name>.img` (about 3 minutes) proves that with two Muxtra drives plugged in, everything comes from the one the Mac started from. `scripts/test-startup-disk.sh` (about 3 minutes) proves Muxtra can make itself the startup disk and put the old one back. `scripts/test-unnamed-install.sh` (about 3 minutes) proves that a system whose partitions have no names, as an install from macOS leaves them, names them itself on first boot.
 
 ## Rules
 

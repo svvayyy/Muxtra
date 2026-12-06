@@ -195,6 +195,8 @@ out="$(mount -t msdos -o rdonly "$image_dev" "$work/src" 2>&1)" || die "Could no
 # -X: no macOS extended attributes, which FAT cannot hold.
 out="$(cp -RX "$work/src/." "$work/esp/" 2>&1)" || die "Could not copy the boot files: $out"
 rm -f "$work/esp/loader/random-seed"
+# Muxtra's first start makes it the startup disk (see muxtra-startup-disk).
+mkdir -p "$work/esp/muxtra" && touch "$work/esp/muxtra/make-startup-disk"
 for entry in "$work"/esp/loader/entries/muxtra-*.conf; do
   [ -e "$entry" ] || die "The boot files have no Muxtra entry."
   MUXTRA_NAMES="$names" /usr/bin/perl -pi -e 's/^(options .*)$/$1 muxtra.name=$ENV{MUXTRA_NAMES}/' "$entry"

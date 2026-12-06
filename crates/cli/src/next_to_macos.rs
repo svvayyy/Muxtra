@@ -225,10 +225,12 @@ pub fn run(manifest: &Path, opts: Options) -> Result<(), Failure> {
         out.paint(Role::Dim, &format!("({})", clock(started.elapsed())))
     );
     println!(
-        "Restart {host} holding the Option key and pick {}, the one with a plain gray drive. macOS does not let anything choose the next startup disk for you, so this first start needs the keyboard.",
+        "Restart {host} holding the Option key and pick {}, the one with a plain gray drive. macOS does not let anything choose the startup disk for it, so this one start needs the keyboard. After that, Muxtra is the startup disk.",
         out.paint(Role::Value, "\"EFI Boot\"")
     );
-    println!("To go back to macOS, restart without holding anything.");
+    println!(
+        "To start macOS, hold Option at startup. To make macOS the startup disk again, run `sudo muxtra-slot startup-disk before` on Muxtra."
+    );
     Ok(())
 }
 

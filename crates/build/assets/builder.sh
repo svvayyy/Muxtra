@@ -568,6 +568,23 @@ for unit in emergency rescue; do
     > "$TARGET/etc/systemd/system/$unit.service.d/muxtra-slot.conf"
 done
 in_target systemctl enable muxtra-health.service muxtra-trial-watch.timer >/dev/null
+# After an install next to macOS, the first start makes Muxtra the Mac's
+# startup disk (macOS cannot set it), so the Option key is needed once.
+cat > "$TARGET/etc/systemd/system/muxtra-startup-disk.service" <<'EOF'
+[Unit]
+Description=Make Muxtra this Mac's startup disk, once, after an install
+ConditionPathExists=/boot/efi/muxtra/make-startup-disk
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/muxtra-slot startup-disk muxtra
+ExecStartPost=/bin/rm -f /boot/efi/muxtra/make-startup-disk
+
+[Install]
+WantedBy=multi-user.target
+EOF
+in_target systemctl enable muxtra-startup-disk.service >/dev/null
 # Without its init program, Debian's initramfs starts a bare shell and
 # waits there forever. Panic instead, so the Mac restarts (panic=10).
 install -d "$TARGET/etc/initramfs-tools/scripts/init-bottom"
