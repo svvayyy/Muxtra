@@ -12,6 +12,7 @@ mod firmware;
 mod host;
 mod keys;
 mod new;
+mod next_to_macos;
 mod passwd;
 mod poof;
 mod prompt;
@@ -46,7 +47,7 @@ enum Command {
     Build(build::BuildArgs),
     /// Report what works, in a virtual machine or on the real Mac
     Check(check::CheckArgs),
-    /// Put Muxtra on a Mac, over a USB stick or a cable
+    /// Put Muxtra on a Mac: a USB drive, a cable, or next to macOS over the network
     #[command(alias = "flash")]
     Poof(poof::PoofArgs),
     /// Send a new build to a Mac that runs Muxtra; it goes back if it fails

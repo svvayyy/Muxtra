@@ -28,6 +28,16 @@ pub struct PoofArgs {
     /// Do not add the Mac to ~/.ssh/config
     #[arg(long)]
     no_ssh_config: bool,
+    /// A Mac running macOS to put Muxtra on over the network, like a name
+    /// from ~/.ssh/config or user@address (with --next-to-macos)
+    #[arg(long, requires = "next_to_macos", conflicts_with = "disk")]
+    host: Option<String>,
+    /// Put Muxtra next to macOS on that Mac's own drive. macOS keeps its files
+    #[arg(long, requires = "host")]
+    next_to_macos: bool,
+    /// How much of the drive Muxtra gets next to macOS, like 64g (the default)
+    #[arg(long, requires = "next_to_macos")]
+    size: Option<String>,
 }
 
 #[derive(Args)]
@@ -59,6 +69,17 @@ pub struct Drive {
 }
 
 pub fn run(args: PoofArgs) -> Result<(), Failure> {
+    if let Some(host) = &args.host {
+        return crate::next_to_macos::run(
+            &args.manifest.manifest,
+            crate::next_to_macos::Options {
+                host,
+                size: args.size.as_deref(),
+                yes: args.yes,
+                no_ssh_config: args.no_ssh_config,
+            },
+        );
+    }
     let p = build::prepare(&args.manifest.manifest)?;
     let o = style::out();
 
@@ -536,7 +557,7 @@ fn copy_data(
 /// The next data extent at or after `pos`, as (start, end), clamped to
 /// `end` and rounded out to whole sectors for raw drives.
 #[cfg(unix)]
-fn next_data(file: &fs::File, pos: u64, end: u64) -> (u64, u64) {
+pub(crate) fn next_data(file: &fs::File, pos: u64, end: u64) -> (u64, u64) {
     use std::os::fd::AsRawFd;
     // The numbers differ by platform: Linux has DATA 3 and HOLE 4, Apple
     // has them the other way around.
@@ -572,7 +593,7 @@ fn next_data(file: &fs::File, pos: u64, end: u64) -> (u64, u64) {
 }
 
 #[cfg(not(unix))]
-fn next_data(_file: &fs::File, pos: u64, end: u64) -> (u64, u64) {
+pub(crate) fn next_data(_file: &fs::File, pos: u64, end: u64) -> (u64, u64) {
     (pos, end)
 }
 
@@ -581,7 +602,7 @@ fn next_data(_file: &fs::File, pos: u64, end: u64) -> (u64, u64) {
 
 /// Adds (or replaces) a clearly marked block for this Mac at the top of
 /// ~/.ssh/config, so it wins over any `Host *` settings below it.
-fn add_ssh_host(name: &str, user: &str, identities: &[PathBuf]) -> Result<(), Failure> {
+pub(crate) fn add_ssh_host(name: &str, user: &str, identities: &[PathBuf]) -> Result<(), Failure> {
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));

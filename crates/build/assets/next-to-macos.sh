@@ -1,0 +1,209 @@
+#!/bin/bash
+# Muxtra next to macOS. Runs as root on a Mac running macOS, sent over SSH
+# by `muxtra poof --host <mac> --next-to-macos`. Uses only what every Mac
+# has: bash, diskutil, plutil, newfs_msdos, hdiutil and Perl.
+#
+#   next-to-macos.sh MODEL BYTES ROOT_BYTES HOME_BYTES
+#
+# MODEL is the Mac model the image was built for; BYTES is how much of the
+# drive Muxtra gets; ROOT_BYTES and HOME_BYTES are the sizes of the image's
+# system slot and home, which the new partitions must hold. It shrinks macOS's APFS container by BYTES, adds
+# Muxtra's partitions in the space (macOS cannot name them, so the boot
+# entry asks Muxtra to name them on first boot), then reads the system
+# from stdin (see the stream format below) and sets up the boot partition.
+#
+# Lines starting with MUXTRA-STEP are progress for the CLI.
+
+set -euo pipefail
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+
+MODEL="$1"
+BYTES="$2"
+ROOT_BYTES="$3"
+HOME_BYTES="$4"
+ESP_TYPE=C12A7328-F81F-11D2-BA4B-00A0C93EC93B
+ROOT_TYPE=4F68BCE3-E8CD-4DB1-96E7-FBCAF984B709
+HOME_TYPE=933AC7E1-2EB4-4F13-B844-0E14E2AEF915
+# What diskutil makes for each size (it takes room for its own Apple_Boot
+# helper partitions out of these, which are removed afterwards).
+ESP_SIZE=1000000000
+SLOT_SIZE=5000000000
+SPARE=500000000
+TOTAL_STEPS=5
+work=""
+
+step() { echo "MUXTRA-STEP $1/$TOTAL_STEPS $2"; }
+# The CLI shows the MUXTRA-ERROR line, not whatever else went to stderr.
+die() { echo "MUXTRA-ERROR $*"; echo "$*" >&2; exit 1; }
+cleanup() {
+  [ -n "$work" ] || return 0
+  for m in "$work/src" "$work/esp"; do
+    umount "$m" >/dev/null 2>&1 || diskutil unmount force "$m" >/dev/null 2>&1 || true
+  done
+  [ -n "${image_dev:-}" ] && hdiutil detach -quiet -force "$image_dev" >/dev/null 2>&1 || true
+  rm -rf "$work" >/dev/null 2>&1 || true
+}
+trap cleanup EXIT
+
+# plist value of KEY from `diskutil ... -plist` output on stdin.
+pval() { plutil -extract "$1" raw -o - - 2>/dev/null; }
+
+# Partitions of a disk, one per line: id type uuid size.
+partitions() {
+  local plist i id
+  plist="$(diskutil list -plist "$1")"
+  for ((i = 0; ; i++)); do
+    id="$(pval "AllDisksAndPartitions.0.Partitions.$i.DeviceIdentifier" <<<"$plist")" || break
+    echo "$id $(pval "AllDisksAndPartitions.0.Partitions.$i.Content" <<<"$plist") $(pval "AllDisksAndPartitions.0.Partitions.$i.DiskUUID" <<<"$plist") $(pval "AllDisksAndPartitions.0.Partitions.$i.Size" <<<"$plist")"
+  done
+}
+
+# Adds a partition after $1 and prints the new one's id. Also notes any
+# Apple_Boot helper partition diskutil sneaks in, to remove later.
+add_partition() {
+  local after="$1" type="$2" size="$3" before after_list id
+  before="$(partitions "$disk" | cut -d' ' -f1)"
+  diskutil addPartition "$after" "%$type%" %noformat% "${size}b" >/dev/null \
+    || die "macOS would not add a partition for Muxtra."
+  after_list="$(partitions "$disk")"
+  while read -r id ptype _ _; do
+    grep -qx "$id" <<<"$before" && continue
+    if [ "$ptype" = Apple_Boot ]; then
+      echo "$id" >>"$work/booters"
+    else
+      echo "$id"
+    fi
+  done <<<"$after_list"
+}
+
+# ---------------------------------------------------------------------------
+step 1 "Checking this Mac"
+[ "$(uname)" = Darwin ] || die "This is not a Mac running macOS."
+actual="$(sysctl -n hw.model)"
+[ "$actual" = "$MODEL" ] \
+  || die "This Mac is a $actual, but muxtra.toml is for a $MODEL. Change mac = \"$actual\" in muxtra.toml and run again."
+store="$(diskutil info -plist / | plutil -extract APFSPhysicalStores.0.APFSPhysicalStore raw -o - -)" \
+  || die "macOS is not on an APFS drive, so Muxtra cannot make room next to it."
+disk="$(diskutil info -plist "$store" | pval ParentWholeDisk)"
+if partitions "$disk" | awk '{print $2}' | grep -qx "$ROOT_TYPE"; then
+  die "Muxtra is already on this Mac's drive. Use \`muxtra update\` to put a new build on it."
+fi
+limits="$(diskutil apfs resizeContainer "$store" limits -plist)"
+current="$(pval CurrentSize <<<"$limits")"
+floor="$(pval MinimumSizePreferred <<<"$limits")"
+new=$((current - BYTES))
+if [ "$new" -lt "$floor" ]; then
+  die "macOS needs at least $((floor / 1000000000)) GB of its $((current / 1000000000)) GB, so Muxtra can get at most $(((current - floor) / 1000000000)) GB. Free up space in macOS, or ask for less with --size."
+fi
+home_size=$((BYTES - ESP_SIZE - 2 * SLOT_SIZE - SPARE))
+[ "$home_size" -ge $((HOME_BYTES + 1000000000)) ] || die "That is not enough room for Muxtra. Give it at least 16 GB."
+# diskutil keeps up to 128 MiB of each size for a helper partition.
+[ $((SLOT_SIZE - 134217728)) -ge "$ROOT_BYTES" ] || die "This build's system slot is bigger than Muxtra makes room for."
+block="$(diskutil info -plist "$disk" | pval DeviceBlockSize)"
+work="$(mktemp -d /tmp/muxtra.XXXXXX)"
+: >"$work/booters"
+
+# ---------------------------------------------------------------------------
+step 2 "Making room: macOS keeps $((new / 1000000000)) GB, Muxtra gets $((BYTES / 1000000000)) GB"
+diskutil apfs resizeContainer "$store" "${new}b" >/dev/null \
+  || die "macOS could not shrink its drive. Nothing changed."
+esp="$(add_partition "$store" "$ESP_TYPE" "$ESP_SIZE")"
+root_a="$(add_partition "$esp" "$ROOT_TYPE" "$SLOT_SIZE")"
+root_b="$(add_partition "$root_a" "$ROOT_TYPE" "$SLOT_SIZE")"
+home="$(add_partition "$root_b" "$HOME_TYPE" "$home_size")"
+while read -r booter; do
+  [ -n "$booter" ] && diskutil eraseVolume "Free Space" %noformat% "$booter" >/dev/null
+done <"$work/booters"
+uuid_of() { partitions "$disk" | awk -v id="$1" '$1 == id {print $3}'; }
+names="$(uuid_of "$esp"):muxtra-efi:$ESP_TYPE,$(uuid_of "$root_a"):muxtra-root-a:$ROOT_TYPE,$(uuid_of "$root_b"):muxtra-root-b:$ROOT_TYPE,$(uuid_of "$home"):muxtra-home:$HOME_TYPE"
+names="$(tr 'A-Z' 'a-z' <<<"$names")"
+# A slot with nothing in it, so nothing old looks like a system.
+dd if=/dev/zero of="/dev/r$root_b" bs=1048576 count=16 2>/dev/null
+
+# ---------------------------------------------------------------------------
+# The stream: for each part, "S <name> <bytes>", then "D <offset> <length>"
+# followed by that many bytes, then "E <sha256 of all D data>". "Q" ends it.
+# Parts: root, home (raw partitions) and esp (a FAT image, read as a file).
+step 3 "Receiving Muxtra"
+MUXTRA_ROOT="/dev/r$root_a" MUXTRA_HOME="/dev/r$home" MUXTRA_ESP="$work/esp.img" \
+  MUXTRA_BLOCK="$block" /usr/bin/perl -e '
+use strict; use warnings; use Fcntl; use Digest::SHA;
+binmode STDIN;
+my %target = (root => $ENV{MUXTRA_ROOT}, home => $ENV{MUXTRA_HOME}, esp => $ENV{MUXTRA_ESP});
+my $block = $ENV{MUXTRA_BLOCK} || 512;
+sub line { my $l = ""; my $c; while (sysread(STDIN, $c, 1)) { last if $c eq "\n"; $l .= $c } return $l }
+sub readn { my ($n) = @_; my $buf = ""; while (length($buf) < $n) { my $got = sysread(STDIN, $buf, $n - length($buf), length($buf)); die "The connection ended in the middle of the system.\n" unless $got } return $buf }
+while (1) {
+  my $l = line();
+  last if $l eq "Q";
+  my (undef, $name, $size) = split / /, $l;
+  my $path = $target{$name} or die "Unknown part $name\n";
+  my $raw = $path =~ m{^/dev/};
+  sysopen(my $fh, $path, $raw ? O_RDWR : (O_RDWR | O_CREAT | O_TRUNC)) or die "Cannot open $path: $!\n";
+  truncate($fh, $size) unless $raw;
+  my $sha = Digest::SHA->new(256); my @ranges; my $sent;
+  while (1) {
+    my ($tag, $a, $b) = split / /, line();
+    if ($tag eq "E") {
+      # hexdigest also resets the digest, so read it once.
+      $sent = $sha->hexdigest;
+      die "$name did not arrive intact.\n" unless $a eq $sent;
+      last;
+    }
+    my ($off, $len) = ($a, $b);
+    die "Bad range in $name\n" if $off + $len > $size || ($raw && ($off % $block || $len % $block));
+    my $left = $len; my $pos = $off;
+    while ($left) {
+      my $n = $left > 8388608 ? 8388608 : $left;
+      my $data = readn($n); $sha->add($data);
+      sysseek($fh, $pos, 0) or die "seek: $!\n";
+      syswrite($fh, $data) == $n or die "Writing $name failed: $!\n";
+      $pos += $n; $left -= $n;
+    }
+    push @ranges, [$off, $len];
+  }
+  # Read everything back and check it against what was sent.
+  my $check = Digest::SHA->new(256);
+  for my $r (@ranges) {
+    my ($pos, $left) = @$r;
+    while ($left) {
+      my $n = $left > 8388608 ? 8388608 : $left; my $data;
+      sysseek($fh, $pos, 0); sysread($fh, $data, $n) == $n or die "Reading $name back failed: $!\n";
+      $check->add($data); $pos += $n; $left -= $n;
+    }
+  }
+  die "$name was not written correctly to the drive.\n" unless $check->hexdigest eq $sent;
+  close $fh;
+  print "MUXTRA-PART $name ok\n";
+}
+' || die "Muxtra did not arrive intact, so it will not start. macOS still starts as before. Its partitions are still on the drive: remove them in Disk Utility, then run again."
+
+# ---------------------------------------------------------------------------
+step 4 "Setting up the boot partition"
+newfs_msdos -F 32 -v MUXTRA "/dev/r$esp" >/dev/null 2>&1 || die "Could not format Muxtra's boot partition."
+mkdir -p "$work/esp" "$work/src"
+# macOS may have opened the new partition on its own.
+diskutil unmount "/dev/$esp" >/dev/null 2>&1 || true
+out="$(mount -t msdos "/dev/$esp" "$work/esp" 2>&1)" || die "Could not open Muxtra's boot partition: $out"
+# Keep Spotlight out of it.
+touch "$work/esp/.metadata_never_index"
+out="$(hdiutil attach -nomount -readonly -imagekey diskimage-class=CRawDiskImage "$work/esp.img" 2>&1)" \
+  || die "Could not open the boot files that were sent: $out"
+image_dev="$(awk '/^\/dev\// {print $1; exit}' <<<"$out")"
+[ -n "$image_dev" ] || die "Could not open the boot files that were sent: $out"
+out="$(mount -t msdos -o rdonly "$image_dev" "$work/src" 2>&1)" || die "Could not read the boot files that were sent ($image_dev): $out"
+# -X: no macOS extended attributes, which FAT cannot hold.
+out="$(cp -RX "$work/src/." "$work/esp/" 2>&1)" || die "Could not copy the boot files: $out"
+rm -f "$work/esp/loader/random-seed"
+for entry in "$work"/esp/loader/entries/muxtra-*.conf; do
+  [ -e "$entry" ] || die "The boot files have no Muxtra entry."
+  MUXTRA_NAMES="$names" /usr/bin/perl -pi -e 's/^(options .*)$/$1 muxtra.name=$ENV{MUXTRA_NAMES}/' "$entry"
+done
+[ -s "$work/esp/EFI/BOOT/BOOTX64.EFI" ] || die "The boot files have no bootloader."
+sync
+umount "$work/src"
+umount "$work/esp"
+
+# ---------------------------------------------------------------------------
+step 5 "Done"
+echo "MUXTRA-DONE $esp"
