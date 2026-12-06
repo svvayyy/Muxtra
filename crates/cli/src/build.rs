@@ -94,13 +94,9 @@ impl Prepared {
 /// Reads the manifest, its keys and password, and plans the build.
 pub fn prepare(manifest: &Path) -> Result<Prepared, Failure> {
     let (path, manifest) = files::load_manifest(manifest)?;
-    let dir = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."))
-        .to_path_buf();
+    let dir = files::folder_of(&path);
     let keys = if manifest.modules.remote.contains(&Remote::Ssh) {
-        keys::resolve(&manifest.user.ssh_keys)?
+        keys::resolve(&manifest.user.ssh_keys, &dir)?
     } else {
         keys::Resolved::default()
     };

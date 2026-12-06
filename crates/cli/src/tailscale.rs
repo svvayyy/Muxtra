@@ -59,7 +59,8 @@ fn run_login(manifest: &std::path::Path, args: LoginArgs) -> Result<(), Failure>
     if args.json {
         style::send_progress_to_stderr();
     }
-    let (_, manifest) = files::load_manifest(manifest)?;
+    let (path, manifest) = files::load_manifest(manifest)?;
+    let dir = crate::files::folder_of(&path);
     let name = manifest.system.name.clone();
     if !manifest.modules.remote.contains(&Remote::Tailscale) {
         return Err(Failure(format!(
@@ -75,7 +76,7 @@ fn run_login(manifest: &std::path::Path, args: LoginArgs) -> Result<(), Failure>
         args.host.clone(),
         &name,
         &manifest.user.name,
-        keys::resolve(&manifest.user.ssh_keys)?.identities,
+        keys::resolve(&manifest.user.ssh_keys, &dir)?.identities,
     );
     let o = style::progress();
     say(&o.paint(Role::Dim, &format!("Connecting to {}...", mac.target)));

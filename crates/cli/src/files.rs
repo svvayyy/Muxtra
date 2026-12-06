@@ -20,6 +20,14 @@ pub fn manifest_path(path: &Path) -> PathBuf {
 }
 
 /// Reads and checks a manifest, with plain-English errors.
+/// The folder that holds a muxtra.toml path ("." for a bare file name).
+pub fn folder_of(path: &Path) -> PathBuf {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+        .to_path_buf()
+}
+
 pub fn load_manifest(path: &Path) -> Result<(PathBuf, Manifest), Failure> {
     let path = manifest_path(path);
     let text = fs::read_to_string(&path).map_err(|_| {

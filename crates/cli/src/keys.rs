@@ -17,10 +17,12 @@ fn home() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-fn expand(path: &str) -> PathBuf {
+/// A key file path from muxtra.toml: `~/` is the home folder, and a
+/// relative path is relative to the folder muxtra.toml is in (`base`).
+fn expand(path: &str, base: &Path) -> PathBuf {
     match path.strip_prefix("~/") {
         Some(rest) => home().join(rest),
-        None => PathBuf::from(path),
+        None => base.join(path),
     }
 }
 
@@ -56,8 +58,9 @@ pub struct Resolved {
     pub identities: Vec<PathBuf>,
 }
 
-/// Resolves every entry, without duplicates.
-pub fn resolve(entries: &[String]) -> Result<Resolved, Failure> {
+/// Resolves every entry, without duplicates. `base` is the folder that
+/// holds muxtra.toml.
+pub fn resolve(entries: &[String], base: &Path) -> Result<Resolved, Failure> {
     let mut out = Resolved::default();
     for entry in entries {
         let (found, pub_file) = if entry == "auto" {
@@ -65,7 +68,7 @@ pub fn resolve(entries: &[String]) -> Result<Resolved, Failure> {
         } else if looks_like_key(entry) {
             (vec![entry.clone()], None)
         } else {
-            let path = expand(entry);
+            let path = expand(entry, base);
             (read_keys(&path)?, Some(path))
         };
         for key in found {
@@ -130,4 +133,20 @@ fn auto_key() -> Result<(Vec<String>, Option<PathBuf>), Failure> {
     );
     let public = dir.join("id_ed25519.pub");
     Ok((read_keys(&public)?, Some(public)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn key_paths_are_relative_to_the_manifest_folder() {
+        let base = Path::new("/projects/mac");
+        assert_eq!(
+            expand("keys/me.pub", base),
+            PathBuf::from("/projects/mac/keys/me.pub")
+        );
+        assert_eq!(expand("/etc/key.pub", base), PathBuf::from("/etc/key.pub"));
+        assert_eq!(expand("~/.ssh/a.pub", base), home().join(".ssh/a.pub"));
+    }
 }

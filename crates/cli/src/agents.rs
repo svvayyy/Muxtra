@@ -47,7 +47,8 @@ pub fn run(agent: Agent, args: AgentArgs) -> Result<(), Failure> {
 }
 
 fn run_login(agent: Agent, manifest: &std::path::Path, args: LoginArgs) -> Result<(), Failure> {
-    let (_, manifest) = files::load_manifest(manifest)?;
+    let (path, manifest) = files::load_manifest(manifest)?;
+    let dir = crate::files::folder_of(&path);
     let name = manifest.system.name.clone();
     let id = agent.id();
     if !manifest.modules.agents.contains(&agent) {
@@ -66,7 +67,7 @@ fn run_login(agent: Agent, manifest: &std::path::Path, args: LoginArgs) -> Resul
         args.host,
         &name,
         &manifest.user.name,
-        keys::resolve(&manifest.user.ssh_keys)?.identities,
+        keys::resolve(&manifest.user.ssh_keys, &dir)?.identities,
     );
     say(&style::progress().paint(Role::Dim, &format!("Connecting to {}...", mac.target)));
 
