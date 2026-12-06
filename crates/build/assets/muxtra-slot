@@ -24,6 +24,7 @@
 #   muxtra-slot health
 #   muxtra-slot give-up
 #   muxtra-slot boot-next
+#   muxtra-slot startup-disk [muxtra|before|status]
 
 set -euo pipefail
 shopt -s nullglob
@@ -328,23 +329,79 @@ guid_hex() {
   local g="${1//-/}"
   echo "${g:6:2}${g:4:2}${g:2:2}${g:0:2}${g:10:2}${g:8:2}${g:14:2}${g:12:2}${g:16:16}"
 }
+# Writes hex as bytes. efivarfs needs a variable in exactly one write(),
+# which printf does not promise, so it goes through a file and one dd.
 hex_to_file() {
-  printf "$(sed 's/../\\x&/g' <<<"$1")" >"$2"
+  local tmp size
+  tmp="$(mktemp)"
+  printf "$(sed 's/../\\x&/g' <<<"$1")" >"$tmp"
+  size="$(stat -c %s "$tmp")"
+  dd if="$tmp" of="$2" bs="$size" count=1 status=none
+  local rc=$?
+  rm -f "$tmp"
+  return $rc
 }
 var_hex() { od -An -v -tx1 <"$1" | tr -d ' \n'; }
 
-# The boot entry for this drive's boot partition: HD(...)/\EFI\BOOT\BOOTX64.EFI.
-esp_load_option() {
-  local dev name sys partuuid fp path
+APPLE_GUID=7c436110-ab2a-4bbb-a880-fe41995c9f82
+BOOT_FILE='\EFI\BOOT\BOOTX64.EFI'
+
+# This drive's boot partition: device, PARTUUID, number, and its start and
+# size in the drive's own blocks (sysfs counts 512-byte sectors, but a
+# device path counts logical blocks, 4096 bytes on some Mac SSDs).
+esp_facts() {
+  local dev name sys disk lbs
   dev="$(readlink -f "$(findmnt -no SOURCE "$ESP")")"
   name="${dev##*/}"
   sys="/sys/class/block/$name"
-  partuuid="$(blkid -s PARTUUID -o value "$dev")"
+  disk="$(readlink -f "$sys/..")"; disk="${disk##*/}"
+  lbs="$(cat "/sys/block/$disk/queue/logical_block_size")"
+  echo "$name $(blkid -s PARTUUID -o value "$dev") $(cat "$sys/partition") $(($(cat "$sys/start") * 512 / lbs)) $(($(cat "$sys/size") * 512 / lbs))"
+}
+
+# The UEFI device path of this drive's bootloader: HD(...)/\EFI\BOOT\BOOTX64.EFI.
+esp_device_path() {
+  local name partuuid num start size fp path
+  read -r name partuuid num start size <<<"$(esp_facts)"
   [ -n "$partuuid" ] || return 1
-  fp="04012a00$(le_hex "$(cat "$sys/partition")" 4)$(le_hex "$(cat "$sys/start")" 8)$(le_hex "$(cat "$sys/size")" 8)$(guid_hex "$partuuid")0202"
-  path="$(utf16_hex '\EFI\BOOT\BOOTX64.EFI')"
-  fp+="0404$(le_hex $((4 + ${#path} / 2)) 2)${path}7fff0400"
+  fp="04012a00$(le_hex "$num" 4)$(le_hex "$start" 8)$(le_hex "$size" 8)$(guid_hex "$partuuid")0202"
+  path="$(utf16_hex "$BOOT_FILE")"
+  echo "${fp}0404$(le_hex $((4 + ${#path} / 2)) 2)${path}7fff0400"
+}
+
+# The boot entry (EFI_LOAD_OPTION) for this drive.
+esp_load_option() {
+  local fp
+  fp="$(esp_device_path)" || return 1
   echo "$(le_hex 1 4)$(le_hex $((${#fp} / 2)) 2)$(utf16_hex Muxtra)${fp}"
+}
+
+# Writes an EFI variable (NV+BS+RT) from hex.
+set_var() {
+  local f="$EFIVARS/$1"
+  [ -e "$f" ] && chattr -i "$f" 2>/dev/null
+  hex_to_file "07000000$2" "$f"
+}
+
+# The number of this drive's boot entry, made if missing.
+boot_entry() {
+  local want f num=""
+  want="$(esp_load_option)" || die "Could not read this drive's boot partition."
+  for f in "$EFIVARS"/Boot[0-9A-F][0-9A-F][0-9A-F][0-9A-F]-$EFI_GLOBAL; do
+    [ -e "$f" ] || continue
+    if [ "$(var_hex "$f" | cut -c9-)" = "$want" ]; then
+      num="${f##*/Boot}"; num="${num%%-*}"
+      echo "$num"
+      return
+    fi
+  done
+  local n
+  for ((n = 0x90; n <= 0xff; n++)); do
+    num="$(printf %04X "$n")"
+    [ -e "$EFIVARS/Boot$num-$EFI_GLOBAL" ] || break
+  done
+  set_var "Boot$num-$EFI_GLOBAL" "$want"
+  echo "$num"
 }
 
 # muxtra-slot boot-next: the firmware starts this drive at the next restart
@@ -352,27 +409,83 @@ esp_load_option() {
 cmd_boot_next() {
   need_root boot-next
   [ -d "$EFIVARS" ] || die "This Mac did not start through UEFI, so it has no boot entries to set."
-  local want f num=""
-  want="$(esp_load_option)" || die "Could not read this drive's boot partition."
-  for f in "$EFIVARS"/Boot[0-9A-F][0-9A-F][0-9A-F][0-9A-F]-$EFI_GLOBAL; do
-    [ -e "$f" ] || continue
-    if [ "$(var_hex "$f" | cut -c9-)" = "$want" ]; then
-      num="${f##*/Boot}"; num="${num%%-*}"
-      break
-    fi
-  done
-  if [ -z "$num" ]; then
-    local n
-    for ((n = 0x90; n <= 0xff; n++)); do
-      num="$(printf %04X "$n")"
-      [ -e "$EFIVARS/Boot$num-$EFI_GLOBAL" ] || break
-    done
-    hex_to_file "07000000$want" "$EFIVARS/Boot$num-$EFI_GLOBAL"
-  fi
-  f="$EFIVARS/BootNext-$EFI_GLOBAL"
-  [ -e "$f" ] && chattr -i "$f" 2>/dev/null
-  hex_to_file "07000000$(le_hex $((16#$num)) 2)" "$f"
+  local num
+  num="$(boot_entry)"
+  set_var "BootNext-$EFI_GLOBAL" "$(le_hex $((16#$num)) 2)"
   echo "The Mac starts this drive at its next restart (boot entry $num)."
+}
+
+# Where the startup disk from before Muxtra is kept, so it can be put back.
+SAVED=$ESP/muxtra/startup-before
+
+# The Apple startup disk setting (what macOS's Startup Disk pane writes) for
+# this drive, as bless writes it for a bootloader file.
+apple_boot_device() {
+  local name partuuid
+  read -r name partuuid _ <<<"$(esp_facts)"
+  local xml="<array><dict><key>IOMatch</key><dict><key>IOProviderClass</key><string>IOMedia</string><key>IOPropertyMatch</key><dict><key>UUID</key><string>${partuuid^^}</string></dict></dict></dict><dict><key>IOEFIDevicePathType</key><string>MediaFilePath</string><key>Path</key><string>${BOOT_FILE}</string></dict></array>"
+  printf '%s' "$xml" | od -An -v -tx1 | tr -d ' \n'
+  echo 00
+}
+
+# muxtra-slot startup-disk: make this drive the one the Mac starts by
+# default ("muxtra"), put back what it started before ("before"), or show it.
+# macOS cannot do this with System Integrity Protection on; Linux can.
+cmd_startup_disk() {
+  need_root startup-disk
+  [ -d "$EFIVARS" ] || die "This Mac did not start through UEFI."
+  local what="${1:-status}" f v num order rest
+  case "$what" in
+    status)
+      f="$EFIVARS/efi-boot-device-data-$APPLE_GUID"
+      if [ -e "$f" ] && [ "$(var_hex "$f" | cut -c9-)" = "$(esp_device_path)" ]; then
+        echo "This Mac starts Muxtra (this drive) by default."
+      else
+        echo "This Mac starts another system by default. \`sudo muxtra-slot startup-disk muxtra\` changes that."
+      fi
+      ;;
+    muxtra)
+      # Keep the old setting once, the first time, to put it back later.
+      if [ ! -d "$SAVED" ]; then
+        mkdir -p "$SAVED"
+        for v in "efi-boot-device-$APPLE_GUID" "efi-boot-device-data-$APPLE_GUID" "BootOrder-$EFI_GLOBAL"; do
+          [ -e "$EFIVARS/$v" ] && cp "$EFIVARS/$v" "$SAVED/$v"
+        done
+        sync -f "$SAVED"
+      fi
+      num="$(boot_entry)"
+      order="$(le_hex $((16#$num)) 2)"
+      if [ -e "$EFIVARS/BootOrder-$EFI_GLOBAL" ]; then
+        rest="$(var_hex "$EFIVARS/BootOrder-$EFI_GLOBAL" | cut -c9-)"
+        while [ -n "$rest" ]; do
+          [ "${rest:0:4}" = "$order" ] || order+="${rest:0:4}"
+          rest="${rest:4}"
+        done
+      fi
+      set_var "BootOrder-$EFI_GLOBAL" "$order"
+      set_var "efi-boot-device-data-$APPLE_GUID" "$(esp_device_path)"
+      set_var "efi-boot-device-$APPLE_GUID" "$(apple_boot_device)"
+      echo "This Mac now starts Muxtra by default. To start macOS once, hold Option at startup; to make it the default again, run \`sudo muxtra-slot startup-disk before\` or pick it in macOS's Startup Disk settings."
+      ;;
+    before)
+      [ -d "$SAVED" ] || die "Muxtra never changed this Mac's startup disk."
+      for v in "efi-boot-device-$APPLE_GUID" "efi-boot-device-data-$APPLE_GUID" "BootOrder-$EFI_GLOBAL"; do
+        if [ -e "$SAVED/$v" ]; then
+          [ -e "$EFIVARS/$v" ] && chattr -i "$EFIVARS/$v" 2>/dev/null
+          # Written in one go with the usual attributes (NV+BS+RT): efivarfs
+          # refuses cp, and some Macs report an extra attribute bit that
+          # cannot be written back.
+          set_var "$v" "$(var_hex "$SAVED/$v" | cut -c9-)" \
+            || die "Could not put back $v."
+        else
+          [ -e "$EFIVARS/$v" ] && { chattr -i "$EFIVARS/$v" 2>/dev/null; rm -f "$EFIVARS/$v"; }
+        fi
+      done
+      rm -rf "$SAVED"
+      echo "This Mac starts what it started before Muxtra again."
+      ;;
+    *) die "Usage: muxtra-slot startup-disk [muxtra|before|status]" ;;
+  esac
 }
 
 case "${1:-}" in
@@ -382,5 +495,6 @@ case "${1:-}" in
   health) shift; cmd_health "$@" ;;
   give-up) shift; cmd_give_up "$@" ;;
   boot-next) shift; cmd_boot_next "$@" ;;
-  *) die "Usage: muxtra-slot status | install --size BYTES --sha256 HEX | refresh | health | give-up | boot-next" ;;
+  startup-disk) shift; cmd_startup_disk "$@" ;;
+  *) die "Usage: muxtra-slot status | install --size BYTES --sha256 HEX | refresh | health | give-up | boot-next | startup-disk" ;;
 esac
