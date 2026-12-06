@@ -249,14 +249,21 @@ fn theme_from_colorfgbg(value: &str) -> Option<Theme> {
 #[cfg(unix)]
 fn ask_terminal() -> Option<Theme> {
     use std::fs::OpenOptions;
-    use std::io::{Read, Write};
-    use std::os::fd::AsRawFd;
 
     let mut tty = OpenOptions::new()
         .read(true)
         .write(true)
         .open("/dev/tty")
         .ok()?;
+    ask_on(&mut tty)
+}
+
+/// Asks the terminal `tty` for its background color and reads the reply.
+#[cfg(unix)]
+fn ask_on(tty: &mut std::fs::File) -> Option<Theme> {
+    use std::io::{Read, Write};
+    use std::os::fd::AsRawFd;
+
     let fd = tty.as_raw_fd();
     // SAFETY: termios and poll calls on a file descriptor we own. The
     // original terminal settings are always restored before returning.
@@ -267,6 +274,11 @@ fn ask_terminal() -> Option<Theme> {
         }
         let mut raw = original;
         libc::cfmakeraw(&mut raw);
+        // Reads return after at most 0.1 s even with no reply. poll() is
+        // no use here: on macOS it does not work on terminals, so a
+        // terminal that never answers would block the read forever.
+        raw.c_cc[libc::VMIN] = 0;
+        raw.c_cc[libc::VTIME] = 1;
         if libc::tcsetattr(fd, libc::TCSANOW, &raw) != 0 {
             return None;
         }
@@ -278,17 +290,10 @@ fn ask_terminal() -> Option<Theme> {
         if asked {
             let deadline = std::time::Instant::now() + std::time::Duration::from_millis(150);
             let mut buf = [0u8; 64];
-            while let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) {
-                let mut pfd = libc::pollfd {
-                    fd,
-                    events: libc::POLLIN,
-                    revents: 0,
-                };
-                if libc::poll(&mut pfd, 1, left.as_millis() as libc::c_int) <= 0 {
-                    break;
-                }
+            while std::time::Instant::now() < deadline {
                 match tty.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
+                    Ok(0) => continue,
+                    Err(_) => break,
                     Ok(n) => reply.extend_from_slice(&buf[..n]),
                 }
                 if reply.ends_with(b"\x07") || reply.ends_with(b"\x1b\\") {
@@ -361,6 +366,36 @@ fn nearest_256(r: u8, g: u8, b: u8) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A terminal that never answers the color question (like a script
+    /// driving muxtra through a pty) must not hang it.
+    #[cfg(unix)]
+    #[test]
+    fn a_terminal_that_never_answers_does_not_hang() {
+        use std::os::fd::FromRawFd;
+        let (mut leader, mut follower) = (0, 0);
+        // SAFETY: openpty fills in two new file descriptors we then own.
+        let ok = unsafe {
+            libc::openpty(
+                &mut leader,
+                &mut follower,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(ok, 0);
+        // SAFETY: both descriptors came from openpty and are not used elsewhere.
+        let (_leader, mut tty) = unsafe {
+            (
+                std::fs::File::from_raw_fd(leader),
+                std::fs::File::from_raw_fd(follower),
+            )
+        };
+        let started = std::time::Instant::now();
+        assert_eq!(ask_on(&mut tty), None);
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    }
 
     fn env(pairs: &[(&str, &str)]) -> Env {
         let get = |k: &str| {
