@@ -2,7 +2,7 @@
 # Proves that Muxtra uses only the drive it started from when a second
 # Muxtra drive (same partition names) is plugged in.
 #
-#   scripts/test-two-drives.sh path/to/build/<name>.img [ssh user]
+#   [MUXTRA_TEST_KEY=~/.ssh/key] scripts/test-two-drives.sh path/to/build/<name>.img [ssh user]
 #
 # Makes a second drive from the image with `muxtra poof-write` (new
 # partition IDs, like a real second stick), then starts a virtual Mac with
@@ -21,6 +21,8 @@ qemu_share="$(dirname "$(command -v qemu-system-x86_64)")/../share/qemu"
 port=$((20000 + RANDOM % 20000))
 ssh_opts=(-p "$port" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null
   -o LogLevel=ERROR -o BatchMode=yes -o ConnectTimeout=5)
+# MUXTRA_TEST_KEY: the private key to sign in with, if not a default one.
+[ -n "${MUXTRA_TEST_KEY:-}" ] && ssh_opts+=(-i "$MUXTRA_TEST_KEY" -o IdentitiesOnly=yes)
 
 say() { printf '\n== %s\n' "$*"; }
 fail() { printf '\nFAILED: %s\n' "$*" >&2; tail -30 "$work/console.log" >&2 || true; exit 1; }

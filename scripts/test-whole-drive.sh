@@ -14,7 +14,7 @@
 #      "macOS" partitions, restarts by itself, and home moves into the
 #      front of the drive and grows, keeping its files,
 #   3. one more restart changes nothing.
-# Takes about 10 minutes on Apple Silicon. Needs QEMU.
+# Takes about 5 minutes on Apple Silicon. Needs QEMU.
 
 set -euo pipefail
 

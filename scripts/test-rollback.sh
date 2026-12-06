@@ -1,7 +1,7 @@
 #!/bin/bash
 # Proves A/B updates and automatic rollback in a virtual Intel Mac.
 #
-#   scripts/test-rollback.sh path/to/build/<name>.img [ssh user]
+#   [MUXTRA_TEST_KEY=~/.ssh/key] scripts/test-rollback.sh path/to/build/<name>.img [ssh user]
 #
 # Boots a copy of a built image (the image itself is not changed), then:
 #   1. installs a good update into slot B and checks the Mac stays on it,
@@ -22,6 +22,8 @@ qemu_share="$(dirname "$(command -v qemu-system-x86_64)")/../share/qemu"
 port=$((20000 + RANDOM % 20000))
 ssh_opts=(-p "$port" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null
   -o LogLevel=ERROR -o BatchMode=yes -o ConnectTimeout=5)
+# MUXTRA_TEST_KEY: the private key to sign in with, if not a default one.
+[ -n "${MUXTRA_TEST_KEY:-}" ] && ssh_opts+=(-i "$MUXTRA_TEST_KEY" -o IdentitiesOnly=yes)
 
 say() { printf '\n== %s\n' "$*"; }
 fail() { printf '\nFAILED: %s\n' "$*" >&2; tail -40 "$work/console.log" >&2 || true; exit 1; }
