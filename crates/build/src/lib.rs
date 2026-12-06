@@ -263,11 +263,7 @@ pub fn plan(manifest: &Manifest, inputs: &Inputs) -> Result<Plan, PlanError> {
         config.push_str(&format!("T2BCE_COMMIT={}\n", quote(hardware::T2BCE_COMMIT)));
         config.push_str(&format!("T2BCE_SHA256={}\n", quote(hardware::T2BCE_SHA256)));
     }
-    let kernel_args = if t2 {
-        hardware::T2_KERNEL_ARGS.join(" ")
-    } else {
-        String::new()
-    };
+    let kernel_args = hardware::kernel_args(&manifest.system.mac).join(" ");
     config.push_str(&format!("KERNEL_ARGS={}\n", quote(&kernel_args)));
     config.push_str(&format!(
         "APPLE_FIRMWARE={}\n",
@@ -596,7 +592,7 @@ mod tests {
         assert!(p.config_sh.contains("T2BCE_SHA256="));
         assert!(
             p.config_sh
-                .contains("KERNEL_ARGS='intel_iommu=on iommu=pt pcie_ports=compat'\n")
+                .contains("KERNEL_ARGS='intel_iommu=on iommu=pt pcie_ports=compat module_blacklist=intel_lpss_pci,intel_lpss_acpi'\n")
         );
         assert!(p.config_sh.contains("APPLE_FIRMWARE='0123abcd'\n"));
         // Other Macs get none of it.

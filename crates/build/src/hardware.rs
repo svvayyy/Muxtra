@@ -25,6 +25,8 @@ pub struct Mac {
     pub early_modules: &'static [&'static str],
     /// Why Thunderbolt networking cannot work on this model, if it cannot.
     pub no_thunderbolt: Option<&'static str>,
+    /// Drivers that must never load on this model, because they hang it.
+    pub blocked_modules: &'static [&'static str],
 }
 
 /// Every Intel Mac gets these.
@@ -46,6 +48,12 @@ pub const T2_KERNEL_ARGS: &[&str] = &["intel_iommu=on", "iommu=pt", "pcie_ports=
 pub const T2BCE_COMMIT: &str = "a973d53c8278e9db5ff8314b816d6880309ed39e";
 pub const T2BCE_SHA256: &str = "ff76afc42deca06a899675e5747bd0d27c325d98ce001f0e98b8222869161d82";
 
+/// Intel LPSS (the chip's low-speed I2C, SPI and UART controllers). On the
+/// 16-inch MacBook Pro its driver hangs a CPU while the system starts
+/// (soft lockup in udev), and nothing Muxtra uses needs it there: the
+/// keyboard and trackpad go through the T2 chip.
+const NO_LPSS: &[&str] = &["intel_lpss_pci", "intel_lpss_acpi"];
+
 /// SPI keyboard and trackpad on 2015-2017 MacBooks and MacBook Pros.
 const SPI_INPUT: &[&str] = &["intel_lpss_pci", "spi_pxa2xx_platform", "applespi"];
 
@@ -60,6 +68,7 @@ const KNOWN: &[Mac] = &[
         // Thunderbolt 2 "Redwood Ridge" (8086:1568), which Linux's
         // Thunderbolt driver does not support.
         no_thunderbolt: Some("its Thunderbolt 2 chip has no Linux driver"),
+        blocked_modules: &[],
     },
     Mac {
         model: "MacBookPro13,3",
@@ -68,6 +77,7 @@ const KNOWN: &[Mac] = &[
         packages: &["firmware-amd-graphics"],
         early_modules: SPI_INPUT,
         no_thunderbolt: None,
+        blocked_modules: &[],
     },
     Mac {
         model: "MacBookPro14,3",
@@ -76,6 +86,7 @@ const KNOWN: &[Mac] = &[
         packages: &["firmware-amd-graphics"],
         early_modules: SPI_INPUT,
         no_thunderbolt: None,
+        blocked_modules: &[],
     },
     Mac {
         model: "MacBookPro15,1",
@@ -84,6 +95,7 @@ const KNOWN: &[Mac] = &[
         packages: T2_PACKAGES,
         early_modules: &[],
         no_thunderbolt: None,
+        blocked_modules: &[],
     },
     Mac {
         model: "MacBookPro16,1",
@@ -92,6 +104,7 @@ const KNOWN: &[Mac] = &[
         packages: T2_PACKAGES,
         early_modules: &[],
         no_thunderbolt: None,
+        blocked_modules: NO_LPSS,
     },
 ];
 
@@ -126,6 +139,26 @@ pub fn is_t2(model: &str) -> bool {
     lookup(model).is_some_and(|m| m.chip == Chip::T2)
 }
 
+/// Drivers that must never load on a model.
+pub fn blocked_modules(model: &str) -> &'static [&'static str] {
+    lookup(model).map_or(&[], |m| m.blocked_modules)
+}
+
+/// Kernel options for a model: t2linux's options on T2 Macs, and the
+/// drivers it must never load.
+pub fn kernel_args(model: &str) -> Vec<String> {
+    let mut args: Vec<String> = if is_t2(model) {
+        T2_KERNEL_ARGS.iter().map(|a| a.to_string()).collect()
+    } else {
+        Vec::new()
+    };
+    let blocked = blocked_modules(model);
+    if !blocked.is_empty() {
+        args.push(format!("module_blacklist={}", blocked.join(",")));
+    }
+    args
+}
+
 /// Drivers to load early for a model.
 pub fn early_modules(model: &str) -> &'static [&'static str] {
     lookup(model).map_or(&[], |m| m.early_modules)
@@ -151,6 +184,25 @@ mod tests {
         assert!(packages("MacBookPro16,1").contains(&"dkms"));
         assert!(early_modules("Macmini8,1").is_empty());
         assert!(lookup("Macmini8,1").is_none());
+    }
+
+    #[test]
+    fn the_16_inch_macbook_pro_never_loads_lpss() {
+        assert_eq!(
+            kernel_args("MacBookPro16,1").join(" "),
+            "intel_iommu=on iommu=pt pcie_ports=compat module_blacklist=intel_lpss_pci,intel_lpss_acpi"
+        );
+        assert!(kernel_args("MacBookPro13,3").is_empty());
+        assert!(kernel_args("Macmini8,1").is_empty());
+        // The T1 MacBook Pros need LPSS for their SPI keyboard.
+        for mac in KNOWN {
+            assert!(
+                !(mac.blocked_modules.contains(&"intel_lpss_pci")
+                    && mac.early_modules.contains(&"intel_lpss_pci")),
+                "{}",
+                mac.model
+            );
+        }
     }
 
     #[test]
