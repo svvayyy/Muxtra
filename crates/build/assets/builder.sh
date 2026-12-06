@@ -239,6 +239,10 @@ copy_exec /usr/bin/tr
 # For muxtra.name= (installs from macOS, which cannot name partitions).
 copy_exec /usr/sbin/sfdisk
 copy_exec /usr/sbin/blockdev
+# For muxtra.grow-home (moving home after a whole-drive install).
+copy_exec /usr/bin/dd
+copy_exec /usr/sbin/e2fsck
+copy_exec /usr/sbin/resize2fs
 EOF
 chmod 0755 "$TARGET/etc/initramfs-tools/hooks/muxtra-boot-disk"
 cat > "$TARGET/etc/initramfs-tools/scripts/local-top/muxtra-boot-disk" <<'EOF'
@@ -314,6 +318,109 @@ done
 exit 0
 EOF
 chmod 0755 "$TARGET/etc/initramfs-tools/scripts/local-top/muxtra-boot-disk"
+# After a whole-drive install, macOS's old space is at the front of the
+# drive and home sits behind the system slots. With muxtra.grow-home (set by
+# take-whole-drive), home moves into that space and grows to fill it, here,
+# before anything is mounted. Every step can be repeated: the old home stays
+# until the new one is complete.
+cat > "$TARGET/etc/initramfs-tools/scripts/local-top/muxtra-grow-home" <<'EOF'
+#!/bin/sh
+case "$1" in prereqs) echo muxtra-boot-disk; exit 0 ;; esac
+grow=""
+for word in $(cat /proc/cmdline); do
+  [ "$word" = muxtra.grow-home ] && grow=1
+done
+[ -n "$grow" ] || exit 0
+[ -r /run/muxtra/boot-disk ] || exit 0
+. /run/muxtra/boot-disk
+[ -n "${DISK:-}" ] || exit 0
+say() { echo "muxtra: $*"; }
+# part NAME: the partition with that name on the boot drive (like nvme0n1p6).
+part() {
+  for p in /sys/class/block/"$DISK"/"$DISK"*; do
+    [ -r "$p/uevent" ] || continue
+    while IFS='=' read -r key value; do
+      if [ "$key" = PARTNAME ] && [ "$value" = "$1" ]; then echo "${p##*/}"; return 0; fi
+    done < "$p/uevent"
+  done
+  return 1
+}
+reread() {
+  blockdev --rereadpt "/dev/$DISK" 2>/dev/null || true
+  udevadm trigger --subsystem-match=block --action=add
+  udevadm settle --timeout=10 || true
+}
+num() { cat "/sys/class/block/$1/partition"; }
+# Start in 512-byte sectors, as sysfs counts.
+start() { cat "/sys/class/block/$1/start"; }
+HOME_TYPE=933AC7E1-2EB4-4F13-B844-0E14E2AEF915
+efi=$(part muxtra-efi) || exit 0
+home=$(part muxtra-home) || home=""
+new=$(part muxtra-home-next) || new=""
+# Already done.
+if [ -n "$home" ] && [ -z "$new" ] && [ "$(start "$home")" -lt "$(start "$efi")" ]; then exit 0; fi
+if [ -n "$home" ]; then
+  if [ -z "$new" ]; then
+    # Nothing may sit in front of Muxtra's boot partition any more.
+    for p in /sys/class/block/"$DISK"/"$DISK"*; do
+      [ -r "$p/start" ] || continue
+      if [ "$(cat "$p/start")" -lt "$(start "$efi")" ]; then
+        say "Something is still in front of Muxtra on this drive, so home stays where it is."
+        exit 0
+      fi
+    done
+    lbs=$(cat "/sys/block/$DISK/queue/logical_block_size")
+    align=$((1048576 / lbs))
+    first=$align
+    end=$(($(start "$efi") * 512 / lbs))
+    size=$(((end - first) / align * align))
+    if [ $((size * lbs)) -le $(($(cat "/sys/class/block/$home/size") * 512)) ]; then
+      say "The free space is smaller than home, so home stays where it is."
+      exit 0
+    fi
+    say "Moving home into the space macOS had."
+    echo "start=$first, size=$size, type=$HOME_TYPE, name=muxtra-home-next" \
+      | sfdisk --quiet --append --no-reread "/dev/$DISK" >/dev/null 2>&1 \
+      || { say "Could not make the new home partition; home stays where it is."; exit 0; }
+    reread
+    new=$(part muxtra-home-next) || { say "The new home partition did not show up."; exit 0; }
+  fi
+  # Plain options only: the initramfs may have klibc's small dd.
+  dd if="/dev/$home" of="/dev/$new" bs=1048576 2>/dev/null \
+    || { say "Copying home failed; the old home is still in use."; exit 0; }
+  blockdev --flushbufs "/dev/$new" 2>/dev/null || true
+  e2fsck -fy "/dev/$new" >/dev/null 2>&1
+  [ $? -lt 4 ] || { say "The copied home has errors; the old home is still in use."; exit 0; }
+  resize2fs "/dev/$new" >/dev/null 2>&1 || { say "Could not grow home; the old home is still in use."; exit 0; }
+  # Partition numbers stay the same when another partition is removed, but
+  # removing one re-reads the table and the devices vanish for a moment, so
+  # note the number first.
+  newnum=$(num "$new")
+  sfdisk --quiet --delete "/dev/$DISK" "$(num "$home")" >/dev/null 2>&1 \
+    || { say "Could not remove the old home."; exit 0; }
+  udevadm settle --timeout=10 || true
+fi
+[ -n "$new" ] || exit 0
+if [ -z "${newnum:-}" ]; then
+  i=0
+  while [ ! -r "/sys/class/block/$new/partition" ] && [ $i -lt 10 ]; do sleep 1; i=$((i + 1)); done
+  newnum=$(num "$new") || exit 0
+fi
+# The new home is complete and the old one is gone: give it home's name,
+# and check that it took (a home with no name would not be mounted).
+for try in 1 2 3; do
+  sfdisk --quiet --part-label "/dev/$DISK" "$newnum" muxtra-home >/dev/null 2>&1 || true
+  reread
+  if part muxtra-home >/dev/null; then
+    say "Home now fills the space macOS had."
+    exit 0
+  fi
+  sleep 2
+done
+say "Could not name the new home. The next start tries again."
+exit 0
+EOF
+chmod 0755 "$TARGET/etc/initramfs-tools/scripts/local-top/muxtra-grow-home"
 
 # The account.
 in_target useradd --create-home --shell /bin/bash --groups sudo "$USER_NAME"
@@ -585,6 +692,126 @@ ExecStartPost=/bin/rm -f /boot/efi/muxtra/make-startup-disk
 WantedBy=multi-user.target
 EOF
 in_target systemctl enable muxtra-startup-disk.service >/dev/null
+# After `muxtra poof --whole-drive`: once Muxtra is the startup disk, erase
+# what macOS had (the list the install wrote), restart once, and let the
+# initramfs move home into that space (muxtra-grow-home).
+cat > "$TARGET/usr/lib/muxtra/take-whole-drive" <<'EOF'
+#!/bin/bash
+# Gives Muxtra the whole drive after a whole-drive install. Two steps, one
+# per start:
+#  1. take-whole-drive exists: check everything, erase the partitions it
+#     lists, ask the next start to move home (muxtra.grow-home), restart.
+#  2. whole-drive-home exists: home has moved; tidy up.
+# Anything unexpected stops it before anything is erased; macOS is left as
+# it was and the reason is printed (journalctl -u muxtra-whole-drive).
+set -euo pipefail
+ESP=/boot/efi
+FLAG=$ESP/muxtra/take-whole-drive
+MOVED=$ESP/muxtra/whole-drive-home
+ROOT_TYPE=4f68bce3-e8cd-4db1-96e7-fbcaf984b709
+HOME_TYPE=933ac7e1-2eb4-4f13-b844-0e14e2aef915
+say() { echo "muxtra: $*"; }
+stop() { say "$* macOS's part of the drive was not erased."; exit 0; }
+lower() { tr '[:upper:]' '[:lower:]' <<<"$1"; }
+# The drive a partition is on, like nvme0n1.
+disk_of() { local d; d="$(readlink -f "/sys/class/block/${1##*/}/..")"; echo "${d##*/}"; }
+entries() { ls "$ESP"/loader/entries/muxtra-*.conf 2>/dev/null; }
+
+if [ ! -e "$FLAG" ]; then
+  [ -e "$MOVED" ] || exit 0
+  home="$(readlink -f /dev/muxtra/muxtra-home)"; efi="$(readlink -f /dev/muxtra/muxtra-efi)"
+  if [ "$(cat "/sys/class/block/${home##*/}/start")" -lt "$(cat "/sys/class/block/${efi##*/}/start")" ]; then
+    for e in $(entries); do sed -i 's/ muxtra\.grow-home//' "$e"; done
+    rm -f "$MOVED"
+    sync -f "$ESP"
+    say "Muxtra has this Mac's whole drive. Home is $(df -h --output=size /home | tail -n 1 | tr -d ' ')."
+  else
+    say "Home has not moved yet; it stays where it is and works as before."
+  fi
+  exit 0
+fi
+
+# Step 1. Only from the very drive the list was written for.
+[ -r /run/muxtra/boot-disk ] || stop "Muxtra does not know which drive it started from."
+. /run/muxtra/boot-disk
+[ -n "${DISK:-}" ] || stop "Muxtra does not know which drive it started from."
+for m in / "$ESP" /home; do
+  [ "$(disk_of "$(readlink -f "$(findmnt -no SOURCE "$m")")")" = "$DISK" ] \
+    || stop "$m is not on the drive Muxtra started from."
+done
+status="$(muxtra-slot startup-disk status 2>&1 || true)"
+grep -q "starts Muxtra" <<<"$status" || stop "Muxtra is not the startup disk yet, so erasing macOS could leave the Mac unable to start."
+
+keep=() erase=()
+while read -r kind uuid _; do
+  case "$kind" in
+    keep) keep+=("$(lower "$uuid")") ;;
+    erase) erase+=("$(lower "$uuid")") ;;
+  esac
+done <"$FLAG"
+[ ${#keep[@]} -eq 4 ] || stop "The install's list of Muxtra's partitions is incomplete."
+for uuid in "${keep[@]}"; do
+  dev="$(readlink -f "/dev/disk/by-partuuid/$uuid" 2>/dev/null)" || dev=""
+  [ -b "$dev" ] && [ "$(disk_of "$dev")" = "$DISK" ] || stop "One of Muxtra's own partitions ($uuid) is not on this drive."
+done
+nums=()
+for uuid in "${erase[@]}"; do
+  dev="$(readlink -f "/dev/disk/by-partuuid/$uuid" 2>/dev/null)" || dev=""
+  [ -b "$dev" ] || continue  # already gone (a start that stopped halfway)
+  [ "$(disk_of "$dev")" = "$DISK" ] || stop "A partition on the list ($uuid) is on another drive."
+  type="$(lower "$(lsblk -dno PARTTYPE "$dev")")"
+  [ "$type" != "$ROOT_TYPE" ] && [ "$type" != "$HOME_TYPE" ] || stop "A partition on the list looks like Muxtra's own."
+  findmnt -S "$dev" >/dev/null && stop "A partition on the list ($dev) is in use."
+  nums+=("$(cat "/sys/class/block/${dev##*/}/partition")")
+done
+# Nothing new may have appeared on the drive since the install.
+for p in /sys/class/block/"$DISK"/"$DISK"*; do
+  [ -r "$p/partition" ] || continue
+  uuid="$(lower "$(lsblk -dno PARTUUID "/dev/${p##*/}")")"
+  case " ${keep[*]} ${erase[*]} " in
+    *" $uuid "*) ;;
+    *) stop "The drive has a partition the install did not know about (/dev/${p##*/})." ;;
+  esac
+done
+
+if [ ${#nums[@]} -gt 0 ]; then
+  say "Erasing macOS and the rest of this drive, as the whole-drive install asked."
+  # The kernel keeps the old table while partitions are in use; the restart
+  # below picks up the new one.
+  sfdisk --quiet --no-reread --delete "/dev/$DISK" "${nums[@]}" >/dev/null 2>&1 || true
+  left="$(sfdisk --quiet --dump "/dev/$DISK" 2>/dev/null)"
+  for uuid in "${erase[@]}"; do
+    grep -qi "uuid=$uuid" <<<"$left" && { say "Could not erase partition $uuid."; exit 1; }
+  done
+fi
+# There is no other system to go back to any more.
+rm -rf "$ESP/muxtra/startup-before"
+for e in $(entries); do
+  grep -q 'muxtra\.grow-home' "$e" || sed -i 's/^\(options .*\)$/\1 muxtra.grow-home/' "$e"
+done
+: >"$MOVED"
+rm -f "$FLAG"
+sync -f "$ESP"
+say "macOS is erased. Restarting once to give its space to Muxtra."
+systemctl --no-block reboot
+EOF
+chmod 0755 "$TARGET/usr/lib/muxtra/take-whole-drive"
+cat > "$TARGET/etc/systemd/system/muxtra-whole-drive.service" <<'EOF'
+[Unit]
+Description=Give Muxtra this Mac's whole drive, after a whole-drive install
+ConditionPathExists=|/boot/efi/muxtra/take-whole-drive
+ConditionPathExists=|/boot/efi/muxtra/whole-drive-home
+After=local-fs.target muxtra-startup-disk.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/muxtra/take-whole-drive
+StandardOutput=journal+console
+
+[Install]
+WantedBy=multi-user.target
+EOF
+in_target systemctl enable muxtra-whole-drive.service >/dev/null
 # Without its init program, Debian's initramfs starts a bare shell and
 # waits there forever. Panic instead, so the Mac restarts (panic=10).
 install -d "$TARGET/etc/initramfs-tools/scripts/init-bottom"

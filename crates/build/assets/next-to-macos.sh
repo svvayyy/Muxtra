@@ -3,7 +3,7 @@
 # by `muxtra poof --host <mac> --next-to-macos`. Uses only what every Mac
 # has: bash, diskutil, plutil, newfs_msdos, hdiutil and Perl.
 #
-#   next-to-macos.sh MODEL BYTES ROOT_BYTES HOME_BYTES
+#   next-to-macos.sh MODEL BYTES ROOT_BYTES HOME_BYTES [whole]
 #
 # MODEL is the Mac model the image was built for; BYTES is how much of the
 # drive Muxtra gets; ROOT_BYTES and HOME_BYTES are the sizes of the image's
@@ -11,6 +11,12 @@
 # Muxtra's partitions in the space (macOS cannot name them, so the boot
 # entry asks Muxtra to name them on first boot), then reads the system
 # from stdin (see the stream format below) and sets up the boot partition.
+#
+# With "whole" (muxtra poof --whole-drive), it also writes the list of every
+# other partition on the drive to muxtra/take-whole-drive on Muxtra's boot
+# partition. Muxtra's first start erases exactly those (macOS, its EFI
+# partition, anything else) once it is the startup disk. macOS cannot erase
+# the drive it runs from, so that part happens on Muxtra.
 #
 # Lines starting with MUXTRA-STEP are progress for the CLI.
 
@@ -21,6 +27,7 @@ MODEL="$1"
 BYTES="$2"
 ROOT_BYTES="$3"
 HOME_BYTES="$4"
+MODE="${5:-next}"
 ESP_TYPE=C12A7328-F81F-11D2-BA4B-00A0C93EC93B
 ROOT_TYPE=4F68BCE3-E8CD-4DB1-96E7-FBCAF984B709
 HOME_TYPE=933AC7E1-2EB4-4F13-B844-0E14E2AEF915
@@ -135,6 +142,22 @@ done <"$work/booters"
 uuid_of() { partitions "$disk" | awk -v id="$1" '$1 == id {print $3}'; }
 names="$(uuid_of "$esp"):muxtra-efi:$ESP_TYPE,$(uuid_of "$root_a"):muxtra-root-a:$ROOT_TYPE,$(uuid_of "$root_b"):muxtra-root-b:$ROOT_TYPE,$(uuid_of "$home"):muxtra-home:$HOME_TYPE"
 names="$(tr 'A-Z' 'a-z' <<<"$names")"
+if [ "$MODE" = whole ]; then
+  # Everything on the drive that is not Muxtra's, by unique partition GUID.
+  : >"$work/take"
+  for id in "$esp" "$root_a" "$root_b" "$home"; do
+    echo "keep $(uuid_of "$id")" >>"$work/take"
+  done
+  plist="$(diskutil list -plist "$disk")"
+  for ((i = 0; ; i++)); do
+    id="$(pval "AllDisksAndPartitions.0.Partitions.$i.DeviceIdentifier" <<<"$plist")" || break
+    case " $esp $root_a $root_b $home " in *" $id "*) continue ;; esac
+    uuid="$(pval "AllDisksAndPartitions.0.Partitions.$i.DiskUUID" <<<"$plist")" \
+      || die "Could not read the ID of $id, so Muxtra will not plan to erase it."
+    echo "erase $uuid $id" >>"$work/take"
+  done
+  grep -q '^erase ' "$work/take" || die "Found nothing of macOS's to erase on this drive."
+fi
 # A slot with nothing in it, so nothing old looks like a system.
 dd if=/dev/zero of="/dev/r$root_b" bs=1048576 count=16 2>/dev/null
 
@@ -215,6 +238,12 @@ out="$(cp -RX "$work/src/." "$work/esp/" 2>&1)" || die "Could not copy the boot 
 rm -f "$work/esp/loader/random-seed"
 # Muxtra's first start makes it the startup disk (see muxtra-startup-disk).
 mkdir -p "$work/esp/muxtra" && touch "$work/esp/muxtra/make-startup-disk"
+if [ "$MODE" = whole ]; then
+  { echo "# muxtra poof --whole-drive: at Muxtra's first start, once it is the"
+    echo "# startup disk, the partitions marked erase are erased. Delete this"
+    echo "# file before that start to keep macOS."
+    cat "$work/take"; } >"$work/esp/muxtra/take-whole-drive"
+fi
 for entry in "$work"/esp/loader/entries/muxtra-*.conf; do
   [ -e "$entry" ] || die "The boot files have no Muxtra entry."
   MUXTRA_NAMES="$names" /usr/bin/perl -pi -e 's/^(options .*)$/$1 muxtra.name=$ENV{MUXTRA_NAMES}/' "$entry"

@@ -22,6 +22,8 @@ pub struct Options<'a> {
     pub no_ssh_config: bool,
     /// The person says Secure Boot is off (needed on T2 Macs).
     pub secure_boot_off: bool,
+    /// Muxtra's first start erases macOS and takes the whole drive.
+    pub whole_drive: bool,
 }
 
 /// The ssh options for a Mac running macOS. The person's own SSH setup
@@ -46,6 +48,7 @@ pub fn run(manifest: &Path, opts: Options) -> Result<(), Failure> {
     let o = style::progress();
     let bytes = match opts.size {
         Some(s) => ntm::parse_size(s)?,
+        None if opts.whole_drive => ntm::WHOLE_DRIVE_BYTES,
         None => ntm::DEFAULT_BYTES,
     };
     let host = opts.host;
@@ -79,7 +82,20 @@ pub fn run(manifest: &Path, opts: Options) -> Result<(), Failure> {
     }
 
     let interactive = prompt::someone_is_here();
-    if !opts.yes {
+    if opts.whole_drive {
+        say(&o.paint(Role::Accent, &ntm::erase_summary(host, &facts)));
+        if !opts.yes {
+            if !interactive {
+                return Err(Failure(
+                    "Giving Muxtra the whole drive erases macOS and everything on it. Confirm with --yes.".to_string(),
+                ));
+            }
+            let answer = prompt::ask(&format!("To erase it, type {host}"), None)?;
+            if answer.trim() != host {
+                return Err(Failure("Nothing changed.".to_string()));
+            }
+        }
+    } else if !opts.yes {
         if !interactive {
             return Err(Failure(
                 "Putting Muxtra next to macOS shrinks macOS's part of the drive. Confirm with --yes.".to_string(),
@@ -146,6 +162,7 @@ pub fn run(manifest: &Path, opts: Options) -> Result<(), Failure> {
             root.bytes() / ntm::MAX_SECTOR * ntm::MAX_SECTOR,
             home.bytes() / ntm::MAX_SECTOR * ntm::MAX_SECTOR,
             password.is_some(),
+            opts.whole_drive,
         ))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -224,6 +241,16 @@ pub fn run(manifest: &Path, opts: Options) -> Result<(), Failure> {
         out.paint(Role::Ok, "✓"),
         out.paint(Role::Dim, &format!("({})", clock(started.elapsed())))
     );
+    if opts.whole_drive {
+        println!(
+            "Nothing is erased yet. Restart {host} holding the Option key and pick {}, the one with a plain gray drive. That first start makes Muxtra the startup disk, erases macOS and everything else on the drive, and restarts once by itself; after that, Muxtra has the whole drive.",
+            out.paint(Role::Value, "\"EFI Boot\"")
+        );
+        println!(
+            "To keep macOS after all, do not start Muxtra: remove its partitions in Disk Utility instead."
+        );
+        return Ok(());
+    }
     println!(
         "Restart {host} holding the Option key and pick {}, the one with a plain gray drive. macOS does not let anything choose the startup disk for it, so this one start needs the keyboard. After that, Muxtra is the startup disk.",
         out.paint(Role::Value, "\"EFI Boot\"")

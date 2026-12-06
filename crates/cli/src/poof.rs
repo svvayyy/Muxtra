@@ -8,7 +8,7 @@
 use crate::build;
 use crate::style::{self, Role, say};
 use crate::{Failure, ManifestArgs, prompt};
-use clap::Args;
+use clap::{ArgGroup, Args};
 use muxtra_build::disk::{self, SECTOR};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 #[derive(Args)]
+#[command(group(ArgGroup::new("over_network").args(["next_to_macos", "whole_drive"])))]
 pub struct PoofArgs {
     #[command(flatten)]
     manifest: ManifestArgs,
@@ -29,18 +30,23 @@ pub struct PoofArgs {
     #[arg(long)]
     no_ssh_config: bool,
     /// A Mac running macOS to put Muxtra on over the network, like a name
-    /// from ~/.ssh/config or user@address (with --next-to-macos)
-    #[arg(long, requires = "next_to_macos", conflicts_with = "disk")]
+    /// from ~/.ssh/config or user@address (with --next-to-macos or --whole-drive)
+    #[arg(long, requires = "over_network", conflicts_with = "disk")]
     host: Option<String>,
     /// Put Muxtra next to macOS on that Mac's own drive. macOS keeps its files
     #[arg(long, requires = "host")]
     next_to_macos: bool,
-    /// How much of the drive Muxtra gets next to macOS, like 64g (the default)
-    #[arg(long, requires = "next_to_macos")]
+    /// Give Muxtra that Mac's whole drive: installs next to macOS, then
+    /// Muxtra's first start ERASES macOS and everything else on the drive
+    #[arg(long, requires = "host", conflicts_with = "next_to_macos")]
+    whole_drive: bool,
+    /// How much of the drive Muxtra gets next to macOS, like 64g (the
+    /// default; 16g with --whole-drive, which grows later)
+    #[arg(long, requires = "host")]
     size: Option<String>,
     /// On a Mac with a T2 chip: you turned Secure Boot off in Startup
     /// Security Utility (Recovery), so the Mac can start Muxtra
-    #[arg(long, requires = "next_to_macos")]
+    #[arg(long, requires = "host")]
     secure_boot_off: bool,
 }
 
@@ -82,6 +88,7 @@ pub fn run(args: PoofArgs) -> Result<(), Failure> {
                 yes: args.yes,
                 no_ssh_config: args.no_ssh_config,
                 secure_boot_off: args.secure_boot_off,
+                whole_drive: args.whole_drive,
             },
         );
     }

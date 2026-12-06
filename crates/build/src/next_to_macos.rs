@@ -13,6 +13,11 @@ pub const SCRIPT: &str = include_str!("../assets/next-to-macos.sh");
 /// What Muxtra gets when --size is not given.
 pub const DEFAULT_BYTES: u64 = 64_000_000_000;
 
+/// What a whole-drive install starts with: as little as possible, because
+/// home moves into macOS's space and grows at Muxtra's first start, and the
+/// space it started in is left over.
+pub const WHOLE_DRIVE_BYTES: u64 = MIN_BYTES;
+
 /// Smallest --size: a boot partition, two system slots and a little home.
 pub const MIN_BYTES: u64 = 16_000_000_000;
 
@@ -62,16 +67,27 @@ pub fn parse_size(text: &str) -> Result<u64, SizeError> {
 /// Mac and runs it as root. With `password`, sudo reads the password from
 /// the first line of stdin (and only that line); without, sudo must not
 /// need one.
-pub fn remote_command(model: &str, bytes: u64, root: u64, home: u64, password: bool) -> String {
+///
+/// With `whole`, the script also writes the list of everything else on the
+/// drive for Muxtra's first start to erase (see `muxtra poof --whole-drive`).
+pub fn remote_command(
+    model: &str,
+    bytes: u64,
+    root: u64,
+    home: u64,
+    password: bool,
+    whole: bool,
+) -> String {
     let sudo = if password {
         "sudo -k -S -p ''"
     } else {
         "sudo -n"
     };
     format!(
-        "f=$(mktemp /tmp/muxtra-install.XXXXXX) && echo {} | base64 -D > \"$f\" && {sudo} /bin/bash \"$f\" {} {bytes} {root} {home}; rc=$?; rm -f \"$f\"; exit $rc",
+        "f=$(mktemp /tmp/muxtra-install.XXXXXX) && echo {} | base64 -D > \"$f\" && {sudo} /bin/bash \"$f\" {} {bytes} {root} {home}{}; rc=$?; rm -f \"$f\"; exit $rc",
         crate::base64(SCRIPT.as_bytes()),
-        crate::quote(model)
+        crate::quote(model),
+        if whole { " whole" } else { "" }
     )
 }
 
@@ -117,6 +133,15 @@ if [ -n "$store" ]; then
   limits=$(diskutil apfs resizeContainer "$store" limits -plist 2>/dev/null)
   echo "current=$(plutil -extract CurrentSize raw -o - - <<<"$limits" 2>/dev/null)"
   echo "minimum=$(plutil -extract MinimumSizePreferred raw -o - - <<<"$limits" 2>/dev/null)"
+fi
+container=$(diskutil info -plist / | plutil -extract APFSContainerReference raw -o - - 2>/dev/null)
+if [ -n "$container" ]; then
+  volumes=$(diskutil list -plist "$container")
+  i=0
+  while v=$(plutil -extract "AllDisksAndPartitions.0.APFSVolumes.$i.VolumeName" raw -o - - <<<"$volumes" 2>/dev/null); do
+    echo "volume=$v"
+    i=$((i + 1))
+  done
 fi
 true"#;
 
@@ -172,6 +197,8 @@ pub struct MacFacts {
     /// Size of macOS's APFS container and the smallest macOS accepts.
     pub current: Option<u64>,
     pub minimum: Option<u64>,
+    /// Names of the volumes in macOS's APFS container.
+    pub volumes: Vec<String>,
 }
 
 impl MacFacts {
@@ -192,6 +219,12 @@ impl MacFacts {
             t2: get("t2") == "yes",
             current: get("current").parse().ok(),
             minimum: get("minimum").parse().ok(),
+            volumes: text
+                .lines()
+                .filter_map(|l| l.strip_prefix("volume="))
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+                .collect(),
         }
     }
 }
@@ -297,6 +330,35 @@ pub fn review(
     Ok(notes)
 }
 
+/// macOS's own helper volumes, left out when telling people what is erased.
+const SYSTEM_VOLUMES: &[&str] = &["Preboot", "Recovery", "VM", "Update"];
+
+/// What `--whole-drive` erases, in words, for the confirmation.
+pub fn erase_summary(host: &str, facts: &MacFacts) -> String {
+    let mut names: Vec<&str> = Vec::new();
+    for v in &facts.volumes {
+        if !SYSTEM_VOLUMES.contains(&v.as_str()) && !names.contains(&v.as_str()) {
+            names.push(v);
+        }
+    }
+    let volumes = if names.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " (its volumes: {})",
+            names
+                .iter()
+                .map(|n| format!("\"{n}\""))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    };
+    format!(
+        "This ERASES {host}'s whole internal drive: macOS {}{volumes}, every file and app on it, any backups stored on it, and the drive's own EFI partition (on Macs that run macOS through OpenCore, that is what starts macOS). Nothing is erased now: Muxtra goes next to macOS first, and its first start erases the rest, once it is the startup disk. Getting macOS back afterwards means reinstalling it from Recovery or a USB installer.",
+        facts.macos
+    )
+}
+
 /// Stream lines. See the script for the format.
 pub fn part_header(name: &str, size: u64) -> String {
     format!("S {name} {size}\n")
@@ -351,14 +413,24 @@ mod tests {
 
     #[test]
     fn the_command_runs_the_script_as_root() {
-        let cmd = remote_command("MacBookPro13,3", 64_000_000_000, 4 << 30, 1 << 30, false);
+        let cmd = remote_command(
+            "MacBookPro13,3",
+            64_000_000_000,
+            4 << 30,
+            1 << 30,
+            false,
+            false,
+        );
         assert!(cmd.contains("base64 -D"));
         assert!(cmd.contains(&crate::base64(SCRIPT.as_bytes())));
         assert!(cmd.contains("sudo -n /bin/bash"));
         assert!(cmd.contains("'MacBookPro13,3' 64000000000 4294967296 1073741824"));
         assert!(cmd.ends_with("exit $rc"));
-        let cmd = remote_command("MacBookPro13,3", 64_000_000_000, 1, 1, true);
+        let cmd = remote_command("MacBookPro13,3", 64_000_000_000, 1, 1, true, false);
         assert!(cmd.contains("sudo -k -S -p ''"));
+        assert!(cmd.contains("64000000000 1 1; rc=$?"));
+        let cmd = remote_command("MacBookPro13,3", 16_000_000_000, 1, 1, false, true);
+        assert!(cmd.contains("16000000000 1 1 whole; rc=$?"));
     }
 
     fn silo() -> MacFacts {
@@ -513,6 +585,22 @@ mod tests {
         // Muxtra's own list counts too, even if the Mac did not say.
         let f = silo();
         assert!(review("mac", &f, "MacBookPro13,3", true, DEFAULT_BYTES, false).is_err());
+    }
+
+    #[test]
+    fn whole_drive_says_what_it_erases() {
+        let f = MacFacts::parse(
+            "model=MacBookPro13,3\nmacos=15.8.2\nvolume=Macintosh HD - Data\nvolume=Preboot\nvolume=Recovery\nvolume=VM\nvolume=Macintosh HD\nvolume=Macintosh HD\nvolume=Update\nvolume=Backups\n",
+        );
+        let text = erase_summary("mac", &f);
+        assert!(text.starts_with("This ERASES mac's whole internal drive: macOS 15.8.2 (its volumes: \"Macintosh HD - Data\", \"Macintosh HD\", \"Backups\")"), "{text}");
+        assert!(text.contains("Nothing is erased now"));
+        assert!(text.contains("EFI partition"));
+        // The script writes the list for Muxtra's first start, only in whole mode.
+        assert!(SCRIPT.contains("MODE=\"${5:-next}\""));
+        assert!(SCRIPT.contains("take-whole-drive"));
+        assert!(SCRIPT.contains("echo \"erase $uuid $id\""));
+        assert_eq!(WHOLE_DRIVE_BYTES, MIN_BYTES);
     }
 
     #[test]
