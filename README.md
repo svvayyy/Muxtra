@@ -20,6 +20,7 @@ Muxtra handles the hard part of running Linux on a Mac (drivers, firmware, and m
 Tested on real hardware, booting from USB and joining Wi-Fi on their own:
 
 - 15-inch MacBook Pro, 2016 (`MacBookPro13,3`, T1), also signed in to Tailscale
+- 16-inch MacBook Pro, 2019 (`MacBookPro16,1`, T2): built-in keyboard, trackpad and Wi-Fi work, and every `muxtra check --real` row passed
 - 21.5-inch iMac, Mid 2014 (`iMac14,4`, no T chip), also running from a 1 TB USB hard drive: every `muxtra check --real` row passed, `muxtra update` switched slots, and an update whose kernel could not start went back to the working slot after three tries
 
 ## Goals
@@ -33,10 +34,15 @@ Tested on real hardware, booting from USB and joining Wi-Fi on their own:
 ## Not yet
 
 - Apple Silicon support. It is planned after the Intel release.
-- T2 Macs, and installing to the Mac's internal drive.
+- Installing to the Mac's internal drive.
+- On T2 Macs, starting Muxtra from an external drive always takes the Option key at startup: Apple's security chip does not let any system choose an external drive for the next restart.
 - Updates on a USB stick: an 8 GB stick only has room for one system slot, so it cannot take updates.
 - Rollback from an external drive that is not the Mac's startup disk. The first try of an update starts the Muxtra drive, but if it fails, the Mac starts its usual startup disk next. Make the Muxtra drive the startup disk to get automatic rollback.
 - Releases, installers, or images you can download.
+
+## Thanks
+
+T2 Macs work thanks to the [t2linux](https://wiki.t2linux.org) project: Muxtra builds their [t2bce](https://github.com/deqrocks/t2bce) driver for the keyboard, trackpad and audio, and its Wi-Fi firmware step is a port of their firmware script.
 
 ## License
 
