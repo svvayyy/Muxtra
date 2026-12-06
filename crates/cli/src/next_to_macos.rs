@@ -20,6 +20,8 @@ pub struct Options<'a> {
     pub size: Option<&'a str>,
     pub yes: bool,
     pub no_ssh_config: bool,
+    /// The person says Secure Boot is off (needed on T2 Macs).
+    pub secure_boot_off: bool,
 }
 
 /// The ssh options for a Mac running macOS. The person's own SSH setup
@@ -51,7 +53,7 @@ pub fn run(manifest: &Path, opts: Options) -> Result<(), Failure> {
 
     // Ask the Mac first, so nobody waits for a build only to hear it is wrong.
     let facts = ssh(host)
-        .arg("sysctl -n hw.model; sw_vers -productVersion; sudo -n true 2>/dev/null && echo nopass || echo pass; diskutil list | grep -q 4F68BCE3-E8CD-4DB1-96E7-FBCAF984B709 && echo installed || echo clean")
+        .arg(ntm::PRECHECK)
         .stdin(Stdio::null())
         .output()
         .map_err(|_| Failure("Could not run ssh on this Mac.".to_string()))?;
@@ -60,22 +62,20 @@ pub fn run(manifest: &Path, opts: Options) -> Result<(), Failure> {
             "Could not reach {host} over SSH. Turn on Remote Login on that Mac (System Settings, General, Sharing), check that `ssh {host}` works from here, then try again."
         )));
     }
-    let facts = String::from_utf8_lossy(&facts.stdout);
-    let mut lines = facts.lines();
-    let actual = lines.next().unwrap_or("").trim().to_string();
-    let macos = lines.next().unwrap_or("").trim().to_string();
-    let needs_password = lines.next().unwrap_or("").trim() != "nopass";
-    let installed = lines.next().unwrap_or("").trim() == "installed";
-    if actual != model {
-        return Err(Failure(format!(
-            "{host} is a {actual}, but muxtra.toml is for a {model}. Change mac = \"{actual}\" in muxtra.toml and run again."
-        )));
-    }
-
-    if installed {
-        return Err(Failure(format!(
-            "Muxtra is already on {host}'s drive. Use `muxtra update` to put a new build on it."
-        )));
+    let facts = ntm::MacFacts::parse(&String::from_utf8_lossy(&facts.stdout));
+    let notes = ntm::review(
+        host,
+        &facts,
+        &model,
+        muxtra_build::hardware::is_t2(&model),
+        bytes,
+        opts.secure_boot_off,
+    )
+    .map_err(Failure)?;
+    let macos = facts.macos.clone();
+    let needs_password = facts.sudo_needs_password;
+    for note in &notes {
+        say(&o.paint(Role::Dim, note));
     }
 
     let interactive = prompt::someone_is_here();

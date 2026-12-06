@@ -98,6 +98,205 @@ pub fn plan_extents(extents: &[(u64, u64)], size: u64) -> (Vec<(u64, u64)>, u64)
     (out, usable)
 }
 
+/// The oldest macOS the install runs on. The script reads diskutil's
+/// answers with `plutil -extract KEY raw`, which first appeared in macOS 12.
+/// Everything else it uses (diskutil addPartition and apfs resizeContainer,
+/// newfs_msdos, hdiutil, cp -X, base64 -D, Perl with Digest::SHA) is older.
+pub const MIN_MACOS: u32 = 12;
+
+/// Shell for SSH, run as the person (no sudo needed): what the CLI checks
+/// before it builds or changes anything. One `key=value` per line.
+pub const PRECHECK: &str = r#"echo "model=$(sysctl -n hw.model)"
+echo "macos=$(sw_vers -productVersion)"
+if sudo -n true 2>/dev/null; then echo sudo=nopass; else echo sudo=pass; fi
+if diskutil list | grep -q 4F68BCE3-E8CD-4DB1-96E7-FBCAF984B709; then echo installed=yes; else echo installed=no; fi
+echo "filevault=$(fdesetup status 2>/dev/null | tr '\n' ' ')"
+if system_profiler SPiBridgeDataType 2>/dev/null | grep -q 'T2 '; then echo t2=yes; else echo t2=no; fi
+store=$(diskutil info -plist / | plutil -extract APFSPhysicalStores.0.APFSPhysicalStore raw -o - - 2>/dev/null)
+if [ -n "$store" ]; then
+  limits=$(diskutil apfs resizeContainer "$store" limits -plist 2>/dev/null)
+  echo "current=$(plutil -extract CurrentSize raw -o - - <<<"$limits" 2>/dev/null)"
+  echo "minimum=$(plutil -extract MinimumSizePreferred raw -o - - <<<"$limits" 2>/dev/null)"
+fi
+true"#;
+
+/// FileVault, as `fdesetup status` reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileVault {
+    Off,
+    On,
+    /// Turning on or off right now, with the percent done if known.
+    Busy {
+        encrypting: bool,
+        percent: Option<String>,
+    },
+    Unknown,
+}
+
+impl FileVault {
+    pub fn parse(status: &str) -> Self {
+        let percent = status
+            .split("Percent completed = ")
+            .nth(1)
+            .and_then(|r| r.split_whitespace().next())
+            .map(|p| p.trim_end_matches('.').to_string());
+        if status.contains("Encryption in progress") {
+            FileVault::Busy {
+                encrypting: true,
+                percent,
+            }
+        } else if status.contains("Decryption in progress") {
+            FileVault::Busy {
+                encrypting: false,
+                percent,
+            }
+        } else if status.contains("FileVault is On") {
+            FileVault::On
+        } else if status.contains("FileVault is Off") {
+            FileVault::Off
+        } else {
+            FileVault::Unknown
+        }
+    }
+}
+
+/// What the CLI learns about the Mac (see [`PRECHECK`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MacFacts {
+    pub model: String,
+    pub macos: String,
+    pub sudo_needs_password: bool,
+    pub installed: bool,
+    pub filevault: FileVault,
+    pub t2: bool,
+    /// Size of macOS's APFS container and the smallest macOS accepts.
+    pub current: Option<u64>,
+    pub minimum: Option<u64>,
+}
+
+impl MacFacts {
+    pub fn parse(text: &str) -> Self {
+        let get = |key: &str| {
+            text.lines()
+                .find_map(|l| l.strip_prefix(key)?.strip_prefix('='))
+                .unwrap_or("")
+                .trim()
+                .to_string()
+        };
+        MacFacts {
+            model: get("model"),
+            macos: get("macos"),
+            sudo_needs_password: get("sudo") != "nopass",
+            installed: get("installed") == "yes",
+            filevault: FileVault::parse(&get("filevault")),
+            t2: get("t2") == "yes",
+            current: get("current").parse().ok(),
+            minimum: get("minimum").parse().ok(),
+        }
+    }
+}
+
+/// The major version of a macOS version like "15.8.2".
+pub fn macos_major(version: &str) -> Option<u32> {
+    version.trim().split('.').next()?.parse().ok()
+}
+
+const GB: u64 = 1_000_000_000;
+
+/// How much macOS can give: the room between its container's size and the
+/// smallest macOS accepts, in whole gigabytes (rounded down).
+fn spare_gb(current: u64, minimum: u64) -> u64 {
+    current.saturating_sub(minimum) / GB
+}
+
+/// Says no, in plain English, to anything that would stop the install or
+/// leave a Mac that cannot start Muxtra. Otherwise returns notes to show
+/// before going ahead. `model` is the Mac muxtra.toml is for, `t2_known`
+/// whether Muxtra's hardware list says that model has a T2 chip.
+pub fn review(
+    host: &str,
+    facts: &MacFacts,
+    model: &str,
+    t2_known: bool,
+    bytes: u64,
+    secure_boot_off: bool,
+) -> Result<Vec<String>, String> {
+    if facts.model != model {
+        return Err(format!(
+            "{host} is a {}, but muxtra.toml is for a {model}. Change mac = \"{}\" in muxtra.toml and run again.",
+            facts.model, facts.model
+        ));
+    }
+    match macos_major(&facts.macos) {
+        Some(major) if major >= MIN_MACOS => {}
+        _ => {
+            return Err(format!(
+                "{host} runs macOS {}. Putting Muxtra next to macOS needs macOS {MIN_MACOS} (Monterey) or newer. Update macOS in System Settings if this Mac can, or put Muxtra on a USB drive with `muxtra poof` instead.",
+                if facts.macos.is_empty() {
+                    "of an unknown version"
+                } else {
+                    &facts.macos
+                }
+            ));
+        }
+    }
+    if facts.installed {
+        return Err(format!(
+            "Muxtra is already on {host}'s drive. Use `muxtra update` to put a new build on it."
+        ));
+    }
+    let mut notes = Vec::new();
+    match &facts.filevault {
+        FileVault::Busy {
+            encrypting,
+            percent,
+        } => {
+            let done = percent
+                .as_deref()
+                .map(|p| format!(" ({p}% done)"))
+                .unwrap_or_default();
+            return Err(format!(
+                "FileVault is still {} {host}'s drive{done}. macOS cannot make room while that runs. Wait until it finishes (System Settings, Privacy & Security, FileVault), then run again.",
+                if *encrypting { "encrypting" } else { "decrypting" }
+            ));
+        }
+        FileVault::On => notes.push(
+            "FileVault is on. macOS stays encrypted and keeps working as before. Muxtra's part of the drive is separate, so FileVault does not cover it.".to_string(),
+        ),
+        FileVault::Off | FileVault::Unknown => {}
+    }
+    if let (Some(current), Some(minimum)) = (facts.current, facts.minimum) {
+        let spare = spare_gb(current, minimum);
+        let need = MIN_BYTES / GB;
+        if spare < need {
+            return Err(format!(
+                "{host}'s drive is too full. macOS needs {} GB of its {} GB, which leaves {spare} GB, and Muxtra needs at least {need} GB. Free up at least {} GB in macOS (System Settings, General, Storage), then run again. Deleted files can stay in local Time Machine snapshots for a day; `tmutil listlocalsnapshots /` lists them.",
+                minimum.div_ceil(GB),
+                (current + GB / 2) / GB,
+                need - spare
+            ));
+        }
+        if bytes > current.saturating_sub(minimum) {
+            return Err(format!(
+                "{host} can give Muxtra at most {spare} GB: macOS needs {} GB of its {} GB. Run again with --size {spare}g, or free up space in macOS (System Settings, General, Storage).",
+                minimum.div_ceil(GB),
+                (current + GB / 2) / GB
+            ));
+        }
+    }
+    if facts.t2 || t2_known {
+        if !secure_boot_off {
+            return Err(format!(
+                "{host} has Apple's T2 chip. Its Secure Boot starts only macOS and Windows, so it would refuse to start Muxtra. Turn it off first: restart {host} holding Command and R until the Apple logo shows, choose Utilities, then Startup Security Utility, sign in, and pick \"No Security\". Restart into macOS and run this again with --secure-boot-off."
+            ));
+        }
+        notes.push(format!(
+            "{host} has a T2 chip. It may not let Muxtra make itself the startup disk. If {host} starts macOS after Muxtra's first start, hold Option at startup and pick \"EFI Boot\"."
+        ));
+    }
+    Ok(notes)
+}
+
 /// Stream lines. See the script for the format.
 pub fn part_header(name: &str, size: u64) -> String {
     format!("S {name} {size}\n")
@@ -160,6 +359,168 @@ mod tests {
         assert!(cmd.ends_with("exit $rc"));
         let cmd = remote_command("MacBookPro13,3", 64_000_000_000, 1, 1, true);
         assert!(cmd.contains("sudo -k -S -p ''"));
+    }
+
+    fn silo() -> MacFacts {
+        MacFacts::parse(
+            "model=MacBookPro13,3\nmacos=15.8.2\nsudo=pass\ninstalled=no\nfilevault=FileVault is Off. \nt2=no\ncurrent=499963170816\nminimum=430686234214\n",
+        )
+    }
+
+    fn check(facts: &MacFacts, bytes: u64, secure_boot_off: bool) -> Result<Vec<String>, String> {
+        review(
+            "mac",
+            facts,
+            "MacBookPro13,3",
+            false,
+            bytes,
+            secure_boot_off,
+        )
+    }
+
+    #[test]
+    fn facts_are_read_from_the_precheck() {
+        let f = silo();
+        assert_eq!(f.model, "MacBookPro13,3");
+        assert_eq!(f.macos, "15.8.2");
+        assert!(f.sudo_needs_password && !f.installed && !f.t2);
+        assert_eq!(f.filevault, FileVault::Off);
+        assert_eq!(f.current, Some(499_963_170_816));
+        assert_eq!(f.minimum, Some(430_686_234_214));
+        assert_eq!(check(&f, DEFAULT_BYTES, false), Ok(vec![]));
+        // Missing lines (old macOS without plutil raw) are not a crash.
+        let old = MacFacts::parse("model=MacBookPro13,3\nmacos=11.7.10\n");
+        assert_eq!(old.current, None);
+        assert!(old.sudo_needs_password);
+    }
+
+    #[test]
+    fn older_macos_is_refused_before_anything_changes() {
+        for v in ["11.7.10", "10.15.7", ""] {
+            let mut f = silo();
+            f.macos = v.to_string();
+            let why = check(&f, DEFAULT_BYTES, false).unwrap_err();
+            assert!(why.contains("needs macOS 12 (Monterey) or newer"), "{why}");
+            assert!(why.contains("USB drive"), "{why}");
+        }
+        for v in ["12.0", "12.7.6", "13.6", "14.7.1", "26.1"] {
+            let mut f = silo();
+            f.macos = v.to_string();
+            assert!(check(&f, DEFAULT_BYTES, false).is_ok(), "{v}");
+        }
+    }
+
+    #[test]
+    fn wrong_model_and_existing_install_are_refused() {
+        let mut f = silo();
+        f.model = "MacBookPro16,1".into();
+        assert!(
+            check(&f, DEFAULT_BYTES, false)
+                .unwrap_err()
+                .contains("Change mac = \"MacBookPro16,1\"")
+        );
+        let mut f = silo();
+        f.installed = true;
+        assert!(
+            check(&f, DEFAULT_BYTES, false)
+                .unwrap_err()
+                .contains("muxtra update")
+        );
+    }
+
+    #[test]
+    fn filevault() {
+        assert_eq!(FileVault::parse("FileVault is Off. "), FileVault::Off);
+        assert_eq!(FileVault::parse("FileVault is On. "), FileVault::On);
+        assert_eq!(FileVault::parse(""), FileVault::Unknown);
+        let busy =
+            FileVault::parse("FileVault is On. Encryption in progress: Percent completed = 42.17 ");
+        assert_eq!(
+            busy,
+            FileVault::Busy {
+                encrypting: true,
+                percent: Some("42.17".into())
+            }
+        );
+        let mut f = silo();
+        f.filevault = busy;
+        let why = check(&f, DEFAULT_BYTES, false).unwrap_err();
+        assert!(
+            why.contains("still encrypting mac's drive (42.17% done)"),
+            "{why}"
+        );
+        f.filevault =
+            FileVault::parse("FileVault is Off. Decryption in progress: Percent completed = 3 ");
+        assert!(
+            check(&f, DEFAULT_BYTES, false)
+                .unwrap_err()
+                .contains("still decrypting")
+        );
+        f.filevault = FileVault::On;
+        let notes = check(&f, DEFAULT_BYTES, false).unwrap();
+        assert!(
+            notes[0].contains("FileVault is on. macOS stays encrypted"),
+            "{notes:?}"
+        );
+    }
+
+    #[test]
+    fn a_nearly_full_drive_gets_exact_numbers() {
+        // 500 GB container, macOS needs 490.2 GB: 9 GB spare.
+        let mut f = silo();
+        f.current = Some(500_000_000_000);
+        f.minimum = Some(490_200_000_000);
+        assert_eq!(
+            check(&f, DEFAULT_BYTES, false).unwrap_err(),
+            "mac's drive is too full. macOS needs 491 GB of its 500 GB, which leaves 9 GB, and Muxtra needs at least 16 GB. Free up at least 7 GB in macOS (System Settings, General, Storage), then run again. Deleted files can stay in local Time Machine snapshots for a day; `tmutil listlocalsnapshots /` lists them."
+        );
+        // 40 GB spare: the default 64 GB is too much, 40 is fine.
+        f.minimum = Some(460_000_000_000);
+        assert_eq!(
+            check(&f, DEFAULT_BYTES, false).unwrap_err(),
+            "mac can give Muxtra at most 40 GB: macOS needs 460 GB of its 500 GB. Run again with --size 40g, or free up space in macOS (System Settings, General, Storage)."
+        );
+        assert!(check(&f, 40 * GB, false).is_ok());
+        assert!(check(&f, 41 * GB, false).is_err());
+        // A real 500 GB drive (as diskutil reports it): the numbers add up.
+        let f = silo();
+        assert_eq!(
+            check(&f, 70 * GB, false).unwrap_err(),
+            "mac can give Muxtra at most 69 GB: macOS needs 431 GB of its 500 GB. Run again with --size 69g, or free up space in macOS (System Settings, General, Storage)."
+        );
+        assert!(check(&f, 69 * GB, false).is_ok());
+        let mut f = silo();
+        // Unknown sizes are left to the script on the Mac.
+        f.current = None;
+        assert!(check(&f, DEFAULT_BYTES, false).is_ok());
+    }
+
+    #[test]
+    fn t2_macs_need_secure_boot_off() {
+        let mut f = silo();
+        f.t2 = true;
+        let why = check(&f, DEFAULT_BYTES, false).unwrap_err();
+        assert!(
+            why.contains("T2 chip") && why.contains("Startup Security Utility"),
+            "{why}"
+        );
+        assert!(
+            why.contains("No Security") && why.contains("--secure-boot-off"),
+            "{why}"
+        );
+        let notes = check(&f, DEFAULT_BYTES, true).unwrap();
+        assert!(notes[0].contains("may not let Muxtra make itself the startup disk"));
+        // Muxtra's own list counts too, even if the Mac did not say.
+        let f = silo();
+        assert!(review("mac", &f, "MacBookPro13,3", true, DEFAULT_BYTES, false).is_err());
+    }
+
+    #[test]
+    fn the_script_refuses_old_macos_and_full_drives_itself() {
+        assert!(SCRIPT.contains(&format!("-lt {MIN_MACOS} ]")));
+        assert!(SCRIPT.contains("drive is too full"));
+        assert!(PRECHECK.contains("fdesetup status"));
+        assert!(PRECHECK.contains("SPiBridgeDataType"));
     }
 
     #[test]

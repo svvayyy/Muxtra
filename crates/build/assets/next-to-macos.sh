@@ -79,6 +79,15 @@ add_partition() {
 # ---------------------------------------------------------------------------
 step 1 "Checking this Mac"
 [ "$(uname)" = Darwin ] || die "This is not a Mac running macOS."
+# plutil's raw output (pval) first appeared in macOS 12.
+version="$(sw_vers -productVersion)"
+major="${version%%.*}"
+if ! [ "$major" -eq "$major" ] 2>/dev/null || [ "$major" -lt 12 ]; then
+  die "This Mac runs macOS $version. Putting Muxtra next to macOS needs macOS 12 (Monterey) or newer. Update macOS in System Settings if this Mac can, or put Muxtra on a USB drive with \`muxtra poof\` instead."
+fi
+if fdesetup status 2>/dev/null | grep -q "in progress"; then
+  die "FileVault is still encrypting or decrypting this Mac's drive. macOS cannot make room while that runs. Wait until it finishes (System Settings, Privacy & Security, FileVault), then run again."
+fi
 actual="$(sysctl -n hw.model)"
 [ "$actual" = "$MODEL" ] \
   || die "This Mac is a $actual, but muxtra.toml is for a $MODEL. Change mac = \"$actual\" in muxtra.toml and run again."
@@ -92,8 +101,14 @@ limits="$(diskutil apfs resizeContainer "$store" limits -plist)"
 current="$(pval CurrentSize <<<"$limits")"
 floor="$(pval MinimumSizePreferred <<<"$limits")"
 new=$((current - BYTES))
+# The same words as the CLI's own check (next_to_macos::review).
+spare=$(((current - floor) / 1000000000))
+needs="macOS needs $(((floor + 999999999) / 1000000000)) GB of its $(((current + 500000000) / 1000000000)) GB"
+if [ "$spare" -lt 16 ]; then
+  die "This Mac's drive is too full. $needs, which leaves $spare GB, and Muxtra needs at least 16 GB. Free up at least $((16 - spare)) GB in macOS (System Settings, General, Storage), then run again. Deleted files can stay in local Time Machine snapshots for a day; \`tmutil listlocalsnapshots /\` lists them."
+fi
 if [ "$new" -lt "$floor" ]; then
-  die "macOS needs at least $((floor / 1000000000)) GB of its $((current / 1000000000)) GB, so Muxtra can get at most $(((current - floor) / 1000000000)) GB. Free up space in macOS, or ask for less with --size."
+  die "This Mac can give Muxtra at most $spare GB: $needs. Run again with --size ${spare}g, or free up space in macOS (System Settings, General, Storage)."
 fi
 home_size=$((BYTES - ESP_SIZE - 2 * SLOT_SIZE - SPARE))
 [ "$home_size" -ge $((HOME_BYTES + 1000000000)) ] || die "That is not enough room for Muxtra. Give it at least 16 GB."
@@ -105,8 +120,11 @@ work="$(mktemp -d /tmp/muxtra.XXXXXX)"
 
 # ---------------------------------------------------------------------------
 step 2 "Making room: macOS keeps $((new / 1000000000)) GB, Muxtra gets $((BYTES / 1000000000)) GB"
-diskutil apfs resizeContainer "$store" "${new}b" >/dev/null \
-  || die "macOS could not shrink its drive. Nothing changed."
+# A resize stopped halfway can leave the drive in a state diskutil refuses
+# to touch again, so a dropped connection must not stop it.
+trap '' HUP
+out="$(diskutil apfs resizeContainer "$store" "${new}b" 2>&1)" \
+  || die "macOS could not shrink its part of the drive, so nothing changed. Often local Time Machine snapshots hold the space: \`tmutil listlocalsnapshots /\` lists them, and they go away on their own within a day. What macOS said: $(tail -n 1 <<<"$out")"
 esp="$(add_partition "$store" "$ESP_TYPE" "$ESP_SIZE")"
 root_a="$(add_partition "$esp" "$ROOT_TYPE" "$SLOT_SIZE")"
 root_b="$(add_partition "$root_a" "$ROOT_TYPE" "$SLOT_SIZE")"

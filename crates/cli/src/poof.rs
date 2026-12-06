@@ -38,6 +38,10 @@ pub struct PoofArgs {
     /// How much of the drive Muxtra gets next to macOS, like 64g (the default)
     #[arg(long, requires = "next_to_macos")]
     size: Option<String>,
+    /// On a Mac with a T2 chip: you turned Secure Boot off in Startup
+    /// Security Utility (Recovery), so the Mac can start Muxtra
+    #[arg(long, requires = "next_to_macos")]
+    secure_boot_off: bool,
 }
 
 #[derive(Args)]
@@ -77,6 +81,7 @@ pub fn run(args: PoofArgs) -> Result<(), Failure> {
                 size: args.size.as_deref(),
                 yes: args.yes,
                 no_ssh_config: args.no_ssh_config,
+                secure_boot_off: args.secure_boot_off,
             },
         );
     }
