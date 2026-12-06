@@ -54,6 +54,8 @@ const BASE_PACKAGES: &[&str] = &[
     "initramfs-tools",
     // fsck for the ext4 partitions at boot, and for muxtra-slot updates.
     "e2fsprogs",
+    // sfdisk, to name partitions made by an install from macOS.
+    "fdisk",
     "systemd-resolved",
     "avahi-daemon",
     "libnss-mdns",

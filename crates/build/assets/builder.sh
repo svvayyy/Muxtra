@@ -236,6 +236,9 @@ case "$1" in prereqs) exit 0 ;; esac
 . /usr/share/initramfs-tools/hook-functions
 manual_add_modules efivarfs
 copy_exec /usr/bin/tr
+# For muxtra.name= (installs from macOS, which cannot name partitions).
+copy_exec /usr/sbin/sfdisk
+copy_exec /usr/sbin/blockdev
 EOF
 chmod 0755 "$TARGET/etc/initramfs-tools/hooks/muxtra-boot-disk"
 cat > "$TARGET/etc/initramfs-tools/scripts/local-top/muxtra-boot-disk" <<'EOF'
@@ -243,6 +246,41 @@ cat > "$TARGET/etc/initramfs-tools/scripts/local-top/muxtra-boot-disk" <<'EOF'
 # Starts the system slot on the drive the Mac started from, not one on
 # another Muxtra drive that happens to be plugged in.
 case "$1" in prereqs) exit 0 ;; esac
+# An install from macOS cannot name partitions, so it passes
+# muxtra.name=PARTUUID:NAME:TYPE,... and they are named here, once, before
+# anything looks for them by name.
+for word in $(cat /proc/cmdline); do
+  case "$word" in muxtra.name=*) names="${word#muxtra.name=}" ;; esac
+done
+if [ -n "${names:-}" ]; then
+  renamed=""
+  IFS_SAVE="$IFS"; IFS=','
+  for item in $names; do
+    IFS="$IFS_SAVE"
+    uuid="${item%%:*}"; rest="${item#*:}"; label="${rest%%:*}"; type="${rest#*:}"
+    i=0
+    while [ ! -e "/dev/disk/by-partuuid/$uuid" ] && [ $i -lt 30 ]; do sleep 1; i=$((i + 1)); done
+    [ -e "/dev/disk/by-partuuid/$uuid" ] || continue
+    part=$(readlink -f "/dev/disk/by-partuuid/$uuid"); part=${part##*/}
+    disk=$(readlink -f "/sys/class/block/$part/.."); disk=${disk##*/}
+    num=$(cat "/sys/class/block/$part/partition")
+    current=""
+    while IFS='=' read -r key value; do [ "$key" = PARTNAME ] && current="$value"; done < "/sys/class/block/$part/uevent"
+    if [ "$current" != "$label" ]; then
+      sfdisk --quiet --part-label "/dev/$disk" "$num" "$label" >/dev/null 2>&1 || true
+      [ -n "$type" ] && sfdisk --quiet --part-type "/dev/$disk" "$num" "$type" >/dev/null 2>&1 || true
+      renamed="$disk"
+    fi
+    IFS=','
+  done
+  IFS="$IFS_SAVE"
+  if [ -n "$renamed" ]; then
+    blockdev --rereadpt "/dev/$renamed" 2>/dev/null || true
+    udevadm trigger --subsystem-match=block --action=add
+    udevadm settle --timeout=10 || true
+  fi
+fi
+
 want="${ROOT#PARTLABEL=}"
 case "$want" in muxtra-root-a|muxtra-root-b) ;; *) exit 0 ;; esac
 vars=/sys/firmware/efi/efivars
