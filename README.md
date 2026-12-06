@@ -31,6 +31,24 @@ Tested on real hardware, booting from USB and joining Wi-Fi on their own:
 - **Proof, not diffs.** One command builds the system, boots it in a virtual machine, and reports what works in plain English.
 - **Hard to brick.** A/B boot with automatic rollback. Risky modules are locked until you unlock them on purpose.
 
+## It's Debian
+
+Muxtra is not a new distribution. A Muxtra system is Debian 13 ("trixie"), installed from Debian's own mirrors, with a thin layer on top:
+
+- the Mac glue: per-model drivers, firmware and kernel settings, tested on real Macs,
+- two system slots, so an update goes into the one that is not running and the Mac goes back on its own if the update does not start,
+- one `muxtra.toml` that says what the machine is.
+
+Everything else is plain Debian. `apt install` works, Debian's security updates apply, and every answer written for Debian (by people or in an agent's training) still holds. The manifest says which Debian release it uses (`[base] debian = "trixie"`), so moving to the next one is a deliberate, one-line change.
+
+## Why not just t2linux, or NixOS?
+
+**t2linux** is the reason T2 Macs run Linux at all, and Muxtra builds on its work (see Thanks). It is a set of kernels, drivers and guides for installing a distribution by hand. Muxtra is the part around those drivers: a manifest that describes the machine, a build that proves it in a virtual Mac before it touches hardware, `muxtra check --real` on the Mac itself, updates that roll back on their own, and installs over the network or next to macOS. It also covers the Macs without a T2 chip, which need their own care (Wi-Fi drivers, Thunderbolt, 4K-sector SSDs, OpenCore-patched macOS next door).
+
+**NixOS** also describes a whole system in a file and can roll back, and it is a great choice if you want to learn Nix. Muxtra makes the opposite trade. Its manifest is a short TOML file that a person or an agent can read in one glance, and underneath is ordinary Debian, which agents already know well. Rollback happens at the level of the whole system slot, kernel and initramfs included, so even an update that cannot boot sends the Mac back to the version that worked.
+
+Muxtra is for people who want a Mac to be a dependable Linux box for themselves and their agents, without becoming experts in Mac firmware or in a new package manager first.
+
 ## Not yet
 
 - Apple Silicon support. It is planned after the Intel release.
