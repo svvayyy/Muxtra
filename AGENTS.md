@@ -13,6 +13,7 @@ A Linux base for Intel Macs, built for AI agents. A `muxtra.toml` manifest descr
 | `crates/manifest` | Reads and checks `muxtra.toml`. No disk or network access. |
 | `crates/build` | Turns a manifest into settings for the builder VM, and reads its progress back. No disk or network access. |
 | `crates/build/assets/builder.sh` | Runs inside the hidden Debian VM and writes the disk image. Its `MUXTRA-STEP` markers are read by the CLI. |
+| `crates/build/assets/next-to-macos.sh` | Runs on a Mac running macOS, as root, for `muxtra poof --host --next-to-macos`: makes room, receives the system, sets up the boot partition. Only uses what every Mac has. |
 | `crates/build/assets/muxtra-slot` | Runs on the Mac: installs updates into the other system slot, keeps one boot entry per slot, and decides at boot whether an update works. |
 | `crates/cli` | The `muxtra` command: `new`, `build`, `check`, `poof` (quiet alias `flash`), `update`, `passwd`, `wifi`, `tailscale login`, `claude login`, `codex login` |
 | `starters/` | Ready-made manifests that `muxtra new` copies. `agent` is the default, and `base` is just the Muxtra base. |
