@@ -44,5 +44,6 @@ To run all of them at once, use `scripts/test-all-vm.sh` (about 35 minutes, plus
 - **Passwords never touch `muxtra.toml`.** Only a hash goes in `muxtra.secrets`, which is git-ignored and readable only by its owner. Never print, log, or test with a real password.
 - **Keep starters valid.** Every file in `starters/` must parse and pass the manifest checks. A test enforces this.
 - **Every default can be turned off** in the manifest.
+- **`--json` output is a contract.** Other agents and apps are built on it. Every JSON result has `ok` (true or false); existing field names and meanings never change, new fields are only added. A change that would break a field needs a new field instead, and a test pins the shape.
 - **Small commits.** One distinct change per commit, with a message that says why.
 - **This repository is public.** No personal names, emails, home network details, or machine nicknames in code, tests, docs, or commit messages. Describe test hardware by Mac model identifier.
