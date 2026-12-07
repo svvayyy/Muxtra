@@ -11,6 +11,7 @@ mod files;
 mod firmware;
 mod host;
 mod keys;
+mod locks;
 mod new;
 mod next_to_macos;
 mod passwd;
@@ -52,6 +53,10 @@ enum Command {
     Poof(poof::PoofArgs),
     /// Send a new build to a Mac that runs Muxtra; it goes back if it fails
     Update(update::UpdateArgs),
+    /// Let the kernel or bootloader on the Mac be changed for a while (asks you first)
+    Unlock(locks::UnlockArgs),
+    /// Lock the kernel and bootloader on the Mac again
+    Lock(locks::LockArgs),
     /// The admin step of poof that writes the drive
     #[command(name = "poof-write", hide = true)]
     PoofWrite(poof::PoofWriteArgs),
@@ -114,6 +119,8 @@ fn main() -> ExitCode {
         Command::Check(args) => check::run(args),
         Command::Poof(args) => poof::run(args),
         Command::Update(args) => update::run(args),
+        Command::Unlock(args) => locks::run_unlock(args),
+        Command::Lock(args) => locks::run_lock(args),
         Command::PoofWrite(args) => poof::write(args),
     };
     match result {

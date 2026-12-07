@@ -14,8 +14,14 @@ pub fn update_partition(parts: &[Part]) -> Option<&Part> {
 }
 
 /// The command that installs an update read from stdin (gzip) on the Mac.
-pub fn install_command(bytes: u64, sha256: &str) -> String {
-    format!("gzip -dc | sudo -n muxtra-slot install --size {bytes} --sha256 {sha256}")
+/// `approval` is the signed approval a locked kernel needs (see `locks`).
+pub fn install_command(bytes: u64, sha256: &str, approval: Option<&str>) -> String {
+    let mut cmd =
+        format!("gzip -dc | sudo -n muxtra-slot install --size {bytes} --sha256 {sha256}");
+    if let Some(a) = approval {
+        cmd.push_str(&format!(" --approval {a}"));
+    }
+    cmd
 }
 
 /// What `muxtra-slot status` says.
@@ -105,10 +111,12 @@ mod tests {
 
     #[test]
     fn install_command_checks_size_and_digest() {
-        let cmd = install_command(4096, &"ab".repeat(32));
+        let cmd = install_command(4096, &"ab".repeat(32), None);
         assert!(
             cmd.starts_with("gzip -dc | sudo -n muxtra-slot install --size 4096 --sha256 abab")
         );
+        assert!(!cmd.contains("--approval"));
+        assert!(install_command(1, "ab", Some("QUJD")).ends_with(" --sha256 ab --approval QUJD"));
     }
 
     #[test]

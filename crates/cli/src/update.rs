@@ -112,7 +112,16 @@ pub fn run(args: UpdateArgs) -> Result<(), Failure> {
             part.bytes() / 1_048_576
         ),
     ));
-    send(&mac, &image, part.offset(), part.bytes(), &sha)?;
+    // A locked kernel takes updates only with your approval, signed here.
+    let approval = crate::locks::approve(&mac, &muxtra_build::locks::install_action(&sha), false)?;
+    send(
+        &mac,
+        &image,
+        part.offset(),
+        part.bytes(),
+        &sha,
+        approval.as_deref(),
+    )?;
     say(&format!(
         "  {} slot {target} is ready.",
         o.paint(Role::Ok, "✓")
@@ -267,7 +276,14 @@ fn hash_part(image: &Path, offset: u64, len: u64) -> Result<String, Failure> {
 }
 
 /// Streams the partition through gzip and SSH into `muxtra-slot install`.
-fn send(mac: &Mac, image: &Path, offset: u64, len: u64, sha: &str) -> Result<(), Failure> {
+fn send(
+    mac: &Mac,
+    image: &Path,
+    offset: u64,
+    len: u64,
+    sha: &str,
+    approval: Option<&str>,
+) -> Result<(), Failure> {
     let mut gzip = Command::new("gzip")
         .args(["-1", "-c"])
         .stdin(Stdio::piped())
@@ -277,7 +293,7 @@ fn send(mac: &Mac, image: &Path, offset: u64, len: u64, sha: &str) -> Result<(),
     let packed = gzip.stdout.take().expect("piped");
     let ssh = Command::new("ssh")
         .args(mac.ssh_args())
-        .arg(slots::install_command(len, sha))
+        .arg(slots::install_command(len, sha, approval))
         .stdin(Stdio::from(packed))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

@@ -12,6 +12,7 @@ pub mod apple_firmware;
 pub mod check;
 pub mod disk;
 pub mod hardware;
+pub mod locks;
 pub mod next_to_macos;
 pub mod slots;
 pub mod tailscale;
