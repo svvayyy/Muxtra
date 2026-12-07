@@ -251,6 +251,13 @@ pub fn plan(manifest: &Manifest, inputs: &Inputs) -> Result<Plan, PlanError> {
     var("MODULE_LABEL", &modules_label);
     config.push_str(&format!("SSH_KEYS=({})\n", quote_list(&inputs.ssh_keys)));
     config.push_str(&format!("START=({})\n", quote_list(&start)));
+    let locked: Vec<String> = manifest
+        .boot
+        .locked
+        .iter()
+        .map(|l| l.id().to_string())
+        .collect();
+    config.push_str(&format!("LOCKED=({})\n", quote_list(&locked)));
     config.push_str(&format!("PACKAGES=({})\n", quote_list(&packages)));
     let agent_ids: Vec<String> = manifest
         .modules
@@ -760,6 +767,7 @@ mod tests {
             include_str!("../../../scripts/test-two-drives.sh"),
             include_str!("../../../scripts/test-unnamed-install.sh"),
             include_str!("../../../scripts/test-whole-drive.sh"),
+            include_str!("../../../scripts/test-locks.sh"),
         ] {
             assert!(script.contains(&format!("serial_console=\"{VM_SERIAL_CONSOLE}\"")));
             assert!(script.contains("-smbios \"$serial_console\""));
@@ -795,6 +803,7 @@ mod tests {
             "WIFI_CONFIGS",
             "WIFI_COUNTRY",
             "DEBUG_LOGS",
+            "LOCKED",
         ] {
             assert!(
                 BUILDER_SH.contains(&format!("${var}"))

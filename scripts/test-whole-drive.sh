@@ -147,7 +147,8 @@ for n in muxtra-efi muxtra-root-a muxtra-root-b muxtra-home; do keep+="keep $(uu
 vm 'echo still-here > ~/whole-drive-marker'
 # What the install leaves on Muxtra's boot partition.
 flags() {
-  vm "sudo -n sh -c 'mkdir -p /boot/efi/muxtra && touch /boot/efi/muxtra/make-startup-disk && cat > /boot/efi/muxtra/take-whole-drive'"
+  # The boot partition is read-only while anything on it is locked.
+  vm "sudo -n muxtra-slot esp-write sh -c 'mkdir -p /boot/efi/muxtra && touch /boot/efi/muxtra/make-startup-disk && cat > /boot/efi/muxtra/take-whole-drive'"
 }
 
 say "1. A list that misses part of macOS changes nothing"

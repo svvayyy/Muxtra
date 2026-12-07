@@ -170,6 +170,16 @@ pub enum Locked {
     Kernel,
 }
 
+impl Locked {
+    /// The name in muxtra.toml and on the Mac, like "kernel".
+    pub fn id(self) -> &'static str {
+        match self {
+            Locked::Bootloader => "bootloader",
+            Locked::Kernel => "kernel",
+        }
+    }
+}
+
 /// Settings for the tailscale module.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

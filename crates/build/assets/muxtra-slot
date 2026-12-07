@@ -17,14 +17,35 @@
 # with its kernel in /muxtra-<slot>/ on the boot partition. The entry's
 # sort-key says which slot is preferred: muxtra-1 before muxtra-2.
 #
+# Locks (boot.locked in muxtra.toml, listed in /etc/muxtra/locked): while
+# the kernel or the bootloader is locked, the boot partition is mounted
+# read-only and only muxtra-slot opens it, for its own writes. apt and
+# bootctl refuse to change a locked part. Unlocking needs an approval
+# signed with one of the SSH keys from muxtra.toml (/etc/muxtra/approvers),
+# whose private half stays on the person's own Mac: `muxtra unlock` there
+# signs it. Updates need one too while the kernel is locked. A fingerprint
+# of the boot files (muxtra/locks.sha256 on the boot partition) shows
+# whether anything changed them another way.
+#
+# This keeps agents and accidents from changing the boot files with the
+# usual tools. It is not a wall against root: root can remount the
+# partition or edit these files. That is what the fingerprint is for.
+#
 # Usage:
 #   muxtra-slot status
-#   muxtra-slot install --size BYTES --sha256 HEX < root.img
+#   muxtra-slot install --size BYTES --sha256 HEX [--approval B64] < root.img
 #   muxtra-slot refresh [--root DIR] [--without KERNEL_VERSION]
 #   muxtra-slot health
 #   muxtra-slot give-up
 #   muxtra-slot boot-next
 #   muxtra-slot startup-disk [muxtra|before|status]
+#   muxtra-slot locks [--facts]
+#   muxtra-slot approve-start
+#   muxtra-slot unlock MODULE... --approval B64 [--minutes N]
+#   muxtra-slot lock [MODULE...]
+# Used by Muxtra itself:
+#   muxtra-slot esp-write COMMAND...   (runs it with the boot partition writable)
+#   muxtra-slot record | boot-locks | apt-guard
 
 set -euo pipefail
 shopt -s nullglob
@@ -34,6 +55,19 @@ ENTRIES=$ESP/loader/entries
 TRIES=3
 UPDATE_MNT=/run/muxtra-update
 BLESS=/usr/lib/systemd/systemd-bless-boot
+LOCKED_LIST=/etc/muxtra/locked
+APPROVERS=/etc/muxtra/approvers
+UNLOCKED=/run/muxtra/unlocked
+APPROVAL=/run/muxtra/approval
+RECORD=$ESP/muxtra/locks.sha256
+# Set by unlock: the next start (or lock) takes the boot files as they are.
+RELOCK_PENDING=$ESP/muxtra/relock-pending
+LOCK_MODULES=(bootloader kernel)
+
+# Run at exit, in order: put the boot partition back, unmount.
+AT_EXIT=()
+run_at_exit() { local c; for c in "${AT_EXIT[@]}"; do eval "$c" || true; done; }
+trap run_at_exit EXIT
 
 # Kept from the running system when an update is installed, so the Mac
 # keeps its identity, its SSH host keys and its Tailscale sign-in.
@@ -76,6 +110,318 @@ slot_part() {
 }
 other_slot() { [ "$1" = a ] && echo b || echo a; }
 upper() { tr '[:lower:]' '[:upper:]' <<<"$1"; }
+
+# --- Locks -------------------------------------------------------------------
+
+# Listed in boot.locked when the system was built.
+in_lock_list() { grep -qx "$1" "$LOCKED_LIST" 2>/dev/null; }
+# Unlocked with `muxtra unlock`, and not run out yet.
+is_unlocked() {
+  local until
+  until="$(cat "$UNLOCKED/$1" 2>/dev/null)" || return 1
+  [[ "$until" =~ ^[0-9]+$ ]] && [ "$(date +%s)" -lt "$until" ]
+}
+is_locked() { in_lock_list "$1" && ! is_unlocked "$1"; }
+# Whether anything on the boot partition is locked right now.
+any_locked() { local m; for m in "${LOCK_MODULES[@]}"; do is_locked "$m" && return 0; done; return 1; }
+locked_message() {
+  echo "The $1 is locked in muxtra.toml, so $2. To change it on purpose, run \`muxtra unlock $1\` on your own Mac first, or change it in muxtra.toml and run \`muxtra update\`."
+}
+
+esp_is_ro() { findmnt -no OPTIONS "$ESP" 2>/dev/null | tr ',' '\n' | grep -qx ro; }
+
+# Makes the boot partition writable until this command ends, then puts it
+# back the way it was. One writer at a time; nested calls share the window.
+esp_open() {
+  [ -n "${MUXTRA_ESP_OPEN:-}" ] && return 0
+  mountpoint -q "$ESP" || return 0
+  install -d -m 0755 /run/muxtra
+  exec 9>/run/muxtra/esp.lock
+  flock 9
+  export MUXTRA_ESP_OPEN=1
+  if esp_is_ro; then
+    mount -o remount,rw "$ESP" || die "Could not open the boot partition for writing."
+    AT_EXIT+=(esp_close)
+  fi
+}
+esp_close() {
+  sync -f "$ESP" 2>/dev/null || true
+  # Unlocked in the meantime: it stays writable until `muxtra lock`.
+  any_locked && mount -o remount,ro "$ESP"
+}
+
+# A fingerprint of everything on the boot partition that decides what the
+# Mac starts, one line per part:
+#   bootloader file <sha256> <path>   every file under EFI/ and loader/
+#   bootloader entry <name>           every boot entry, try counter left out
+#   kernel <slot> entry <sha256>      a slot's entry, minus title/sort-key/version
+#   kernel <slot> linux|initrd <sha256>
+# Left out: try counters and sort keys (updates and rollback change them),
+# the random seed, and Muxtra's own notes in muxtra/.
+boot_digest() {
+  (
+    cd "$ESP" || exit 1
+    find EFI loader -type f 2>/dev/null | LC_ALL=C sort | while IFS= read -r f; do
+      case "$f" in loader/entries/*|loader/random-seed) continue ;; esac
+      echo "bootloader file $(sha256sum <"$f" | cut -c1-64) $f"
+    done
+    for f in loader/entries/*.conf; do
+      n="$(sed -E 's/\+[0-9]+(-[0-9]+)?\.conf$/.conf/' <<<"${f##*/}")"
+      echo "bootloader entry $n"
+      case "$n" in
+        muxtra-[ab].conf)
+          echo "kernel ${n:7:1} entry $(grep -vE '^(title|sort-key|version)([[:space:]]|$)' "$f" | sha256sum | cut -c1-64)" ;;
+      esac
+    done | LC_ALL=C sort
+    for s in a b; do
+      for k in linux initrd; do
+        [ -f "muxtra-$s/$k" ] && echo "kernel $s $k $(sha256sum <"muxtra-$s/$k" | cut -c1-64)"
+      done
+    done
+    true
+  )
+}
+
+# Takes the boot files as they are now as the ones Muxtra put there.
+record_digest() {
+  esp_open
+  install -d "$ESP/muxtra"
+  boot_digest >"$RECORD.new"
+  sync -f "$RECORD.new"
+  mv -f "$RECORD.new" "$RECORD"
+  rm -f "$RELOCK_PENDING"
+}
+
+# What changed since the record, for one module, in plain words.
+changed_parts() {
+  local module="$1" line
+  [ -f "$RECORD" ] || return 0
+  { diff <(grep "^$module " "$RECORD") <(boot_digest | grep "^$module ") || true; } \
+    | sed -n 's/^[<>] //p' | while read -r _ a b c; do
+      case "$module $a $b" in
+        "kernel "[ab]" entry") echo "slot $(upper "$a")'s boot entry" ;;
+        "kernel "[ab]" "*) echo "slot $(upper "$a")'s $b" ;;
+        "bootloader entry "*) echo "the list of boot entries ($b)" ;;
+        *) echo "$c" ;;
+      esac
+    done | sort -u | paste -sd ',' - | sed 's/,/, /g'
+}
+
+# Kernel packages stay as built while the kernel is locked: `apt upgrade`
+# leaves them out, and the apt hook refuses the rest.
+hold_kernels() {
+  local pkgs
+  pkgs="$(dpkg-query -W -f '${Package} ${Status}\n' 'linux-image-*' 2>/dev/null | awk '$4 == "installed" {print $1}')"
+  [ -n "$pkgs" ] || return 0
+  # shellcheck disable=SC2086
+  apt-mark "$1" $pkgs >/dev/null 2>&1 || true
+}
+
+# Checks an approval signed on the person's own Mac (`muxtra unlock`,
+# `muxtra update`): the signature of "muxtra <action> <nonce>" by one of
+# the SSH keys from muxtra.toml, for the nonce approve-start gave out.
+# The nonce works once.
+verify_approval() {
+  local action="$1" approval="$2" nonce made tmp ok=1
+  [ -n "$approval" ] || return 1
+  read -r nonce made 2>/dev/null <"$APPROVAL" || return 1
+  rm -f "$APPROVAL"
+  [ -n "$nonce" ] && [ "$(( $(date +%s) - ${made:-0} ))" -lt 900 ] || return 1
+  [ -s "$APPROVERS" ] && command -v ssh-keygen >/dev/null || return 1
+  tmp="$(mktemp -d)"
+  if base64 -d <<<"$approval" >"$tmp/sig" 2>/dev/null; then
+    printf 'muxtra %s %s\n' "$action" "$nonce" >"$tmp/msg"
+    ssh-keygen -Y verify -f "$APPROVERS" -I muxtra -n muxtra -s "$tmp/sig" <"$tmp/msg" >/dev/null 2>&1 && ok=0
+  fi
+  rm -rf "$tmp"
+  return $ok
+}
+not_approved() {
+  die "$1 needs an approval from your own Mac, and this one did not check out (it is signed with one of the SSH keys in muxtra.toml, and works once, within 15 minutes). Run \`muxtra $2\` on your Mac."
+}
+
+# muxtra-slot approve-start: a fresh nonce for the next approval.
+cmd_approve_start() {
+  need_root approve-start
+  install -d -m 0755 /run/muxtra
+  local nonce
+  nonce="$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
+  (umask 077; echo "$nonce $(date +%s)" >"$APPROVAL")
+  echo "$nonce"
+}
+
+# Reads module names; dies on anything else.
+read_modules() {
+  local m
+  for m in "$@"; do
+    case "$m" in
+      bootloader|kernel) ;;
+      *) die "\"$m\" cannot be locked or unlocked. Use bootloader or kernel." ;;
+    esac
+  done
+}
+
+# muxtra-slot unlock: after an approval from the person's Mac, lets the
+# kernel and/or bootloader be changed here, until `lock`, a restart, or
+# --minutes (default 60) run out.
+cmd_unlock() {
+  local modules=() approval="" minutes=60 m until
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --approval) approval="${2:-}"; shift 2 ;;
+      --minutes) minutes="${2:-}"; shift 2 ;;
+      *) modules+=("$1"); shift ;;
+    esac
+  done
+  need_root unlock
+  [ ${#modules[@]} -gt 0 ] || die "Say what to unlock: bootloader, kernel, or both."
+  read_modules "${modules[@]}"
+  [[ "$minutes" =~ ^[0-9]+$ ]] && [ "$minutes" -ge 1 ] && [ "$minutes" -le 1440 ] \
+    || die "--minutes takes a number from 1 to 1440."
+  for m in "${modules[@]}"; do
+    in_lock_list "$m" || die "The $m is not locked in muxtra.toml, so there is nothing to unlock."
+  done
+  verify_approval "unlock $(IFS=,; echo "${modules[*]}")" "$approval" \
+    || not_approved "Unlocking" "unlock ${modules[*]}"
+  esp_open
+  until=$(( $(date +%s) + minutes * 60 ))
+  install -d -m 0755 "$UNLOCKED"
+  for m in "${modules[@]}"; do
+    echo "$until" >"$UNLOCKED/$m"
+    [ "$m" = kernel ] && hold_kernels unhold
+  done
+  install -d "$ESP/muxtra"
+  : >"$RELOCK_PENDING"
+  # Writable from now until the lock comes back.
+  AT_EXIT=()
+  sync -f "$ESP"
+  systemctl stop muxtra-relock.timer >/dev/null 2>&1 || true
+  systemd-run --quiet --unit=muxtra-relock --on-active="${minutes}min" --timer-property=AccuracySec=1s \
+    /usr/sbin/muxtra-slot lock >/dev/null 2>&1 || true
+  echo "Unlocked: ${modules[*]}, for $minutes minutes or until the next restart, whichever comes first. \`muxtra lock\` locks it again sooner."
+}
+
+# muxtra-slot lock: locks again what was unlocked (everything by default)
+# and takes the boot files as they are now.
+cmd_lock() {
+  need_root lock
+  local modules=("$@") m
+  [ ${#modules[@]} -gt 0 ] || modules=("${LOCK_MODULES[@]}")
+  read_modules "${modules[@]}"
+  esp_open
+  for m in "${modules[@]}"; do
+    rm -f "$UNLOCKED/$m"
+    is_locked kernel && [ "$m" = kernel ] && hold_kernels hold
+  done
+  any_locked && record_digest
+  if ! is_unlocked bootloader && ! is_unlocked kernel; then
+    systemctl stop muxtra-relock.timer >/dev/null 2>&1 || true
+  fi
+  if any_locked && ! esp_is_ro; then
+    sync -f "$ESP"
+    mount -o remount,ro "$ESP" || die "Could not make the boot partition read-only. Something has a file open there; restarting the Mac locks it too."
+  fi
+  AT_EXIT=()
+  local now=()
+  for m in "${LOCK_MODULES[@]}"; do is_locked "$m" && now+=("$m"); done
+  if [ ${#now[@]} -gt 0 ]; then
+    echo "Locked: ${now[*]}."
+  else
+    echo "Nothing is locked in muxtra.toml."
+  fi
+}
+
+# muxtra-slot locks: what is locked and whether it held.
+#   --facts prints key<TAB>value lines for `muxtra check`.
+cmd_locks() {
+  need_root locks
+  local m list=() unlocked=() changed=() detail=() d esp=rw
+  for m in "${LOCK_MODULES[@]}"; do
+    in_lock_list "$m" || continue
+    list+=("$m")
+    if is_unlocked "$m"; then
+      unlocked+=("$m for $(( ($(cat "$UNLOCKED/$m") - $(date +%s) + 59) / 60 )) more min")
+    else
+      d="$(changed_parts "$m")"
+      [ -n "$d" ] && { changed+=("$m"); detail+=("$d"); }
+    fi
+  done
+  esp_is_ro && esp=ro
+  if [ "${1:-}" = --facts ]; then
+    printf 'lock-list\t%s\n' "$(IFS=,; echo "${list[*]}")"
+    printf 'lock-unlocked\t%s\n' "$(IFS=,; echo "${unlocked[*]}")"
+    printf 'lock-esp\t%s\n' "$esp"
+    printf 'lock-record\t%s\n' "$([ -f "$RECORD" ] && echo yes || echo no)"
+    printf 'lock-changed\t%s\n' "$(IFS=,; echo "${changed[*]}")"
+    printf 'lock-changed-detail\t%s\n' "$(IFS=';'; echo "${detail[*]}")"
+    return 0
+  fi
+  if [ ${#list[@]} -eq 0 ]; then
+    echo "Nothing is locked in muxtra.toml."
+    return 0
+  fi
+  echo "Locked in muxtra.toml: ${list[*]}."
+  [ ${#unlocked[@]} -gt 0 ] && echo "Unlocked on purpose: ${unlocked[*]}."
+  echo "Boot partition: $([ "$esp" = ro ] && echo read-only || echo writable)."
+  if [ ${#changed[@]} -gt 0 ]; then
+    echo "Changed outside Muxtra: ${detail[*]}."
+  elif [ -f "$RECORD" ]; then
+    echo "Unchanged since Muxtra last wrote them."
+  fi
+}
+
+# muxtra-slot boot-locks: at every start. Keeps kernel packages held, and
+# takes the boot files as they are on the first start (an install may have
+# added to the boot entry) or after an unlock (a restart locks again).
+cmd_boot_locks() {
+  need_root boot-locks
+  any_locked || return 0
+  is_locked kernel && hold_kernels hold
+  if [ ! -f "$RECORD" ] || [ -e "$RELOCK_PENDING" ]; then
+    record_digest
+    echo "Took the boot files as they are now."
+  fi
+  local m d
+  for m in "${LOCK_MODULES[@]}"; do
+    is_locked "$m" || continue
+    d="$(changed_parts "$m")"
+    [ -z "$d" ] || echo "The locked $m was changed outside Muxtra: $d." >&2
+  done
+  return 0
+}
+
+# muxtra-slot esp-write COMMAND...: for Muxtra's own services that write to
+# the boot partition (systemd-bless-boot, the random seed, first-start steps).
+cmd_esp_write() {
+  need_root esp-write
+  [ $# -gt 0 ] || die "Usage: muxtra-slot esp-write COMMAND..."
+  esp_open
+  local rc=0
+  "$@" || rc=$?
+  exit $rc
+}
+
+# muxtra-slot apt-guard: apt's DPkg::Pre-Install-Pkgs hook (version 2).
+# Refuses changes to a locked kernel, and removing the bootloader.
+cmd_apt_guard() {
+  local line pkg _old _dir _new action refused=()
+  # The header, then apt's settings up to an empty line.
+  while IFS= read -r line && [ -n "$line" ]; do :; done
+  while read -r pkg _old _dir _new action; do
+    case "$pkg" in
+      linux-image-*)
+        [ "$action" = "**CONFIGURE**" ] || { is_locked kernel && refused+=("kernel:$pkg"); } ;;
+      systemd-boot|systemd-boot-efi|systemd-boot-tools)
+        [ "$action" = "**REMOVE**" ] && is_locked bootloader && refused+=("bootloader:$pkg") ;;
+    esac
+  done
+  [ ${#refused[@]} -eq 0 ] && return 0
+  local r
+  for r in "${refused[@]}"; do
+    locked_message "${r%%:*}" "apt did not change ${r#*:}" >&2
+  done
+  return 1
+}
 
 # This slot's boot entry file, with or without a try counter. Empty if none.
 entry_file() {
@@ -144,6 +490,13 @@ cmd_refresh() {
     esac
   done
   need_root refresh
+  if [ "$root" = / ] && is_locked kernel; then
+    # kernel-install runs this after apt changes a kernel or initrd. The
+    # boot partition keeps what the last update put there.
+    locked_message kernel "the boot partition keeps the kernel and initrd it has" >&2
+    return 0
+  fi
+  [ "$root" = / ] && esp_open
   slot="$(slot_in "$root/etc/kernel/cmdline")" \
     || die "$root/etc/kernel/cmdline does not say which system slot this is."
   version="$(newest_kernel "$root" "$without")"
@@ -154,6 +507,8 @@ cmd_refresh() {
     rank="$(awk '$1 == "sort-key" { print $2 }' "$current")"
   fi
   write_entry "$root" "$slot" "$version" "${name:-muxtra-$slot.conf}" "${rank:-muxtra-1}"
+  # The builder has no record yet; the first start makes it.
+  [ -f "$RECORD" ] && record_digest
   echo "Slot $(upper "$slot") starts Linux $version."
 }
 
@@ -176,17 +531,23 @@ carry_state() {
 # muxtra-slot install: writes an update into the other slot and gives it
 # three tries. stdin is the raw system partition of a built image.
 cmd_install() {
-  local size="" sha="" cur new part part_bytes got rank_file version
+  local size="" sha="" approval="" cur new part part_bytes got rank_file version
   while [ $# -gt 0 ]; do
     case "$1" in
       --size) size="$2"; shift 2 ;;
       --sha256) sha="$2"; shift 2 ;;
+      --approval) approval="${2:-}"; shift 2 ;;
       *) die "muxtra-slot install does not know \"$1\"." ;;
     esac
   done
   need_root install
   [[ "$size" =~ ^[0-9]+$ ]] && [[ "$sha" =~ ^[0-9a-f]{64}$ ]] \
     || die "muxtra-slot install needs --size and --sha256 for the update it reads."
+  # An update brings its own kernel, so a locked kernel needs the person's
+  # approval for exactly this update.
+  if is_locked kernel; then
+    verify_approval "install $sha" "$approval" || not_approved "An update while the kernel is locked" "update"
+  fi
   cur="$(running_slot)"
   new="$(other_slot "$cur")"
   part="$(slot_part "$new")"
@@ -206,6 +567,7 @@ cmd_install() {
     || die "The update is $((size / 1048576)) MB, more than slot $(upper "$new") holds ($((part_bytes / 1048576)) MB)."
   ! mountpoint -q "$UPDATE_MNT" || die "Another update is being installed right now."
 
+  esp_open
   # The other slot cannot be started while it is half written.
   rm -f "$ENTRIES/muxtra-$new.conf" "$ENTRIES"/muxtra-"$new"+*.conf
   echo "Writing the update to slot $(upper "$new")..."
@@ -221,7 +583,7 @@ cmd_install() {
 
   install -d "$UPDATE_MNT"
   mount "$part" "$UPDATE_MNT"
-  trap 'umount "$UPDATE_MNT" 2>/dev/null || true' EXIT
+  AT_EXIT=('umount "$UPDATE_MNT" 2>/dev/null' "${AT_EXIT[@]}")
   [ -f "$UPDATE_MNT/etc/kernel/cmdline" ] && [ -x "$UPDATE_MNT/usr/sbin/muxtra-slot" ] \
     || die "The update is not a Muxtra system, so it was not installed."
   sed -i -E "s/root=PARTLABEL=muxtra-root-[ab]/root=PARTLABEL=muxtra-root-$new/" "$UPDATE_MNT/etc/kernel/cmdline"
@@ -233,9 +595,9 @@ cmd_install() {
   write_entry "$UPDATE_MNT" "$new" "$version" "muxtra-$new+$TRIES.conf" muxtra-1
   rank_file="$(entry_file "$cur")"
   sed -i -E 's/^sort-key .*/sort-key muxtra-2/' "$rank_file"
+  any_locked && record_digest
   sync
   umount "$UPDATE_MNT"
-  trap - EXIT
   # The Mac may normally start another drive (Muxtra on a USB drive, macOS
   # inside). Ask the firmware to start this drive once, for the update.
   cmd_boot_next >/dev/null 2>&1 || true
@@ -434,6 +796,7 @@ apple_boot_device() {
 cmd_startup_disk() {
   need_root startup-disk
   [ -d "$EFIVARS" ] || die "This Mac did not start through UEFI."
+  [ "${1:-status}" = status ] || esp_open
   local what="${1:-status}" f v num order rest
   case "$what" in
     status)
@@ -496,5 +859,13 @@ case "${1:-}" in
   give-up) shift; cmd_give_up "$@" ;;
   boot-next) shift; cmd_boot_next "$@" ;;
   startup-disk) shift; cmd_startup_disk "$@" ;;
-  *) die "Usage: muxtra-slot status | install --size BYTES --sha256 HEX | refresh | health | give-up | boot-next | startup-disk" ;;
+  locks) shift; cmd_locks "$@" ;;
+  approve-start) shift; cmd_approve_start "$@" ;;
+  unlock) shift; cmd_unlock "$@" ;;
+  lock) shift; cmd_lock "$@" ;;
+  record) shift; need_root record; record_digest ;;
+  boot-locks) shift; cmd_boot_locks "$@" ;;
+  esp-write) shift; cmd_esp_write "$@" ;;
+  apt-guard) shift; cmd_apt_guard "$@" ;;
+  *) die "Usage: muxtra-slot status | install --size BYTES --sha256 HEX [--approval B64] | refresh | health | give-up | boot-next | startup-disk | locks | approve-start | unlock MODULE... --approval B64 | lock [MODULE...]" ;;
 esac

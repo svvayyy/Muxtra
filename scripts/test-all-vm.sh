@@ -1,6 +1,6 @@
 #!/bin/bash
 # Builds one test image and runs every virtual-Mac test against it:
-# rollback, two drives, unnamed install, startup disk and whole drive.
+# rollback, two drives, unnamed install, startup disk, whole drive, locks.
 #
 #   [MUXTRA_TEST_KEY=~/.ssh/key] scripts/test-all-vm.sh [--image path/to/<name>.img] [--keep]
 #
@@ -77,7 +77,7 @@ fi
 
 results=()
 failed=0
-for t in rollback two-drives unnamed-install startup-disk whole-drive; do
+for t in rollback two-drives unnamed-install startup-disk whole-drive locks; do
   say "test-$t"
   started=$SECONDS
   if "$here/scripts/test-$t.sh" "$image"; then
@@ -90,7 +90,7 @@ done
 
 say "Summary"
 printf '%s\n' "${results[@]}"
-if pgrep -f "qemu-system-x86_64.*/muxtra-(rollback|two|startup|unnamed)" >/dev/null 2>&1; then
+if pgrep -f "qemu-system-x86_64.*/muxtra-(rollback|two|startup|unnamed|whole|locks)" >/dev/null 2>&1; then
   echo "Warning: a test virtual Mac is still running." >&2
 fi
 exit "$failed"

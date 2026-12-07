@@ -207,6 +207,12 @@ cat > "$TARGET/etc/fstab" <<'EOF'
 # x-systemd.growfs: home grows to fill whatever drive Muxtra lands on.
 /dev/muxtra/muxtra-home  /home      ext4  defaults,noatime,x-systemd.growfs  0 2
 EOF
+if [ ${#LOCKED[@]} -gt 0 ]; then
+  # A locked kernel or bootloader: the boot partition stays read-only, and
+  # only muxtra-slot opens it, for its own writes (see muxtra-slot).
+  sed -i 's|^\(/dev/muxtra/muxtra-efi .*vfat  *\)umask=0077 |\1umask=0077,ro |' "$TARGET/etc/fstab"
+  grep -q 'umask=0077,ro ' "$TARGET/etc/fstab" || { echo "Could not make the boot partition read-only." >&2; exit 1; }
+fi
 
 # More than one Muxtra drive can be plugged in at once (a USB stick next
 # to an installed drive), with the same partition names. Everything comes
@@ -598,7 +604,7 @@ Description=Save Muxtra debug logs to the boot partition
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/sbin/muxtra-save-logs
+ExecStart=/usr/sbin/muxtra-slot esp-write /usr/local/sbin/muxtra-save-logs
 EOF
   cat > "$TARGET/etc/systemd/system/muxtra-save-logs.timer" <<'EOF'
 [Unit]
@@ -686,7 +692,7 @@ After=local-fs.target
 [Service]
 Type=oneshot
 ExecStart=/usr/sbin/muxtra-slot startup-disk muxtra
-ExecStartPost=/bin/rm -f /boot/efi/muxtra/make-startup-disk
+ExecStartPost=/usr/sbin/muxtra-slot esp-write /bin/rm -f /boot/efi/muxtra/make-startup-disk
 
 [Install]
 WantedBy=multi-user.target
@@ -723,6 +729,8 @@ if [ ! -e "$FLAG" ]; then
   if [ "$(cat "/sys/class/block/${home##*/}/start")" -lt "$(cat "/sys/class/block/${efi##*/}/start")" ]; then
     for e in $(entries); do sed -i 's/ muxtra\.grow-home//' "$e"; done
     rm -f "$MOVED"
+    # The boot entries changed on purpose: take them as they are now.
+    muxtra-slot record
     sync -f "$ESP"
     say "Muxtra has this Mac's whole drive. Home is $(df -h --output=size /home | tail -n 1 | tr -d ' ')."
   else
@@ -791,6 +799,7 @@ for e in $(entries); do
 done
 : >"$MOVED"
 rm -f "$FLAG"
+muxtra-slot record
 sync -f "$ESP"
 say "macOS is erased. Restarting once to give its space to Muxtra."
 systemctl --no-block reboot
@@ -805,7 +814,7 @@ After=local-fs.target muxtra-startup-disk.service
 
 [Service]
 Type=oneshot
-ExecStart=/usr/lib/muxtra/take-whole-drive
+ExecStart=/usr/sbin/muxtra-slot esp-write /usr/lib/muxtra/take-whole-drive
 StandardOutput=journal+console
 
 [Install]
@@ -859,6 +868,80 @@ mount -t sysfs sys "$TARGET/sys"
 in_target muxtra-slot refresh >/dev/null
 [ -s "$TARGET/boot/efi/muxtra-a/linux" ] && [ -s "$TARGET/boot/efi/loader/entries/muxtra-a.conf" ] \
   || { echo "The kernel did not reach the EFI partition." >&2; exit 1; }
+
+# Locks (boot.locked). Everything below is in place on every system, and
+# does nothing while /etc/muxtra/locked is empty. See muxtra-slot.
+install -d "$TARGET/etc/muxtra"
+printf '%s\n' "${LOCKED[@]}" | grep . > "$TARGET/etc/muxtra/locked" || true
+# Unlocks, and updates of a locked kernel, are approved with a signature
+# from one of these keys, made on the person's own Mac.
+for key in "${SSH_KEYS[@]}"; do
+  printf 'muxtra namespaces="muxtra" %s\n' "$key"
+done > "$TARGET/etc/muxtra/approvers"
+chmod 0644 "$TARGET/etc/muxtra/locked" "$TARGET/etc/muxtra/approvers"
+cat > "$TARGET/etc/apt/apt.conf.d/50muxtra-locks" <<'EOF'
+// Muxtra: apt refuses to change a locked kernel or to remove the bootloader.
+DPkg::Pre-Install-Pkgs { "/usr/sbin/muxtra-slot apt-guard"; };
+DPkg::Tools::Options::/usr/sbin/muxtra-slot::Version "2";
+EOF
+# bootctl as people and scripts type it (systemd-boot's own package
+# scripts too) goes through this: refused while the bootloader is locked,
+# and given the boot partition to write to while it is not.
+install -d "$TARGET/usr/local/sbin"
+cat > "$TARGET/usr/local/sbin/bootctl" <<'EOF'
+#!/bin/bash
+# Muxtra: keeps a locked bootloader from being changed (see muxtra-slot).
+verb=""
+for a in "$@"; do case "$a" in -*) ;; *) verb="$a"; break ;; esac; done
+[ "$(id -u)" = 0 ] || exec /usr/bin/bootctl "$@"
+locked=0
+if grep -qx bootloader /etc/muxtra/locked 2>/dev/null; then
+  until="$(cat /run/muxtra/unlocked/bootloader 2>/dev/null)" || until=0
+  { [[ "$until" =~ ^[0-9]+$ ]] && [ "$(date +%s)" -lt "$until" ]; } || locked=1
+fi
+case "$verb" in
+  install|update|remove|unlink|cleanup|set-*|reboot-to-firmware)
+    if [ "$locked" = 1 ]; then
+      echo "The bootloader is locked in muxtra.toml, so \`bootctl $verb\` did not run. To change it on purpose, run \`muxtra unlock bootloader\` on your own Mac first." >&2
+      # systemd-boot's package runs `bootctl update` on upgrades. That is
+      # not an error: the bootloader just stays as it is.
+      [ "$verb" = update ] && exit 0
+      exit 1
+    fi
+    exec /usr/sbin/muxtra-slot esp-write /usr/bin/bootctl "$@" ;;
+  random-seed) exec /usr/sbin/muxtra-slot esp-write /usr/bin/bootctl "$@" ;;
+esac
+exec /usr/bin/bootctl "$@"
+EOF
+chmod 0755 "$TARGET/usr/local/sbin/bootctl"
+# systemd's own writers to the boot partition go through the same window.
+install -d "$TARGET/etc/systemd/system/systemd-bless-boot.service.d" \
+  "$TARGET/etc/systemd/system/systemd-boot-random-seed.service.d" \
+  "$TARGET/etc/systemd/system/systemd-boot-update.service.d"
+printf '[Service]\nExecStart=\nExecStart=/usr/sbin/muxtra-slot esp-write /usr/lib/systemd/systemd-bless-boot good\n' \
+  > "$TARGET/etc/systemd/system/systemd-bless-boot.service.d/muxtra-locks.conf"
+printf '[Service]\nExecStart=\nExecStart=/usr/sbin/muxtra-slot esp-write /usr/bin/bootctl --graceful random-seed\n' \
+  > "$TARGET/etc/systemd/system/systemd-boot-random-seed.service.d/muxtra-locks.conf"
+printf '[Service]\nExecStart=\nExecStart=/usr/local/sbin/bootctl --no-variables --graceful update\n' \
+  > "$TARGET/etc/systemd/system/systemd-boot-update.service.d/muxtra-locks.conf"
+cat > "$TARGET/etc/systemd/system/muxtra-locks.service" <<'EOF'
+[Unit]
+Description=Keep the locked kernel and bootloader locked
+After=local-fs.target muxtra-startup-disk.service muxtra-whole-drive.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/muxtra-slot boot-locks
+
+[Install]
+WantedBy=multi-user.target
+EOF
+in_target systemctl enable muxtra-locks.service >/dev/null
+if printf '%s\n' "${LOCKED[@]}" | grep -qx kernel; then
+  # `apt upgrade` leaves the kernel as built; updates bring new ones.
+  mapfile -t kernels < <(in_target dpkg-query -W -f '${Package} ${Status}\n' 'linux-image-*' | awk '$4 == "installed" {print $1}')
+  in_target apt-mark hold "${kernels[@]}" >/dev/null
+fi
 
 # ---------------------------------------------------------------------------
 step 7 "Cleaning up"

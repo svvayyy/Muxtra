@@ -108,9 +108,25 @@ wait_settled() {
 
 status() { vm 'sudo -n muxtra-slot status'; }
 
+# approval ACTION: a one-time approval for the virtual Mac, signed with the
+# test key the way `muxtra update` and `muxtra unlock` sign one.
+approval() {
+  local key="${MUXTRA_TEST_KEY:-}" k nonce
+  if [ -z "$key" ]; then
+    for k in ~/.ssh/id_ed25519 ~/.ssh/id_ecdsa ~/.ssh/id_rsa; do
+      [ -f "$k" ] && { key="$k"; break; }
+    done
+  fi
+  nonce="$(vm 'sudo -n muxtra-slot approve-start')"
+  printf 'muxtra %s %s\n' "$1" "$nonce" | ssh-keygen -Y sign -q -n muxtra -f "$key" | base64 | tr -d '\n'
+}
+
+# The image locks its kernel, so each update needs an approval.
 install_update() {
+  local a
+  a="$(approval "install $root_sha")"
   gzip -1 -c "$work/root.img" \
-    | vm "gzip -dc | sudo -n muxtra-slot install --size $root_bytes --sha256 $root_sha"
+    | vm "gzip -dc | sudo -n muxtra-slot install --size $root_bytes --sha256 $root_sha --approval $a"
 }
 
 restart() { vm 'sudo -n systemctl reboot' || true; sleep 10; }
@@ -140,7 +156,8 @@ status | grep -q '^Slot B: .*, works$' || fail "Slot B was not confirmed as work
 
 say "2. An update whose kernel panics (broken initrd) goes back to B"
 install_update
-vm 'sudo -n sh -c "head -c 1048576 /dev/urandom > /boot/efi/muxtra-a/initrd && sync"'
+# The boot partition is read-only while the kernel is locked.
+vm 'sudo -n muxtra-slot esp-write sh -c "head -c 1048576 /dev/urandom > /boot/efi/muxtra-a/initrd && sync"'
 restart
 wait_ssh 900 || fail "The Mac did not come back after the broken update."
 wait_settled || true
