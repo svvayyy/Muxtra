@@ -14,6 +14,7 @@ Muxtra handles the hard part of running Linux on a Mac (drivers, firmware, and m
 - `muxtra poof` puts the image on a USB stick for the Mac to boot from. `muxtra poof --host <mac> --next-to-macos` puts it on a Mac's own drive next to macOS, over the network, with no USB drive or cable: macOS keeps its files. The first start takes the Option key once; from then on Muxtra is the startup disk, and `sudo muxtra-slot startup-disk before` makes macOS the startup disk again. Installing next to macOS needs macOS 12 or newer. FileVault can stay on: macOS stays encrypted, and Muxtra's part of the drive is separate from it. On T2 Macs, turn Secure Boot off in Startup Security Utility first and pass `--secure-boot-off`.
 - `muxtra poof --host <mac> --whole-drive` gives Muxtra the Mac's whole internal drive. macOS cannot erase the drive it runs from, so Muxtra goes next to macOS first. Its first start makes it the startup disk, erases macOS and everything else that was on the drive (after checking that the drive is exactly as the install left it), restarts once, and moves home into the freed space. The command says what will be erased and asks you to type the Mac's name (or `--yes`).
 - `muxtra update` sends a new build to a Mac that already runs Muxtra, over SSH. It goes into the system slot that is not running and gets three tries to start. If it never comes up, the Mac goes back to the slot that worked, on its own. Home folders, Wi-Fi networks, the Tailscale sign-in and the Mac's SSH identity carry over.
+- The kernel and the bootloader are locked by default (`locked` in muxtra.toml). On the Mac, the boot partition is read-only, and `apt`, `bootctl` and kernel updates refuse to change them, even with sudo. `muxtra unlock kernel` (run on your own Mac, after you say yes) opens them for an hour or until the next restart, and `muxtra lock` closes them again. `muxtra update` works while they are locked. See [What locks protect against](#what-locks-protect-against).
 - `muxtra wifi` saves Wi-Fi networks (only the derived key is stored), and `muxtra tailscale login` signs the Mac in to Tailscale with a link.
 - The default `agent` starter installs Claude Code and Codex. `muxtra claude login` and `muxtra codex login` sign them in to your account with a link, with no API keys stored anywhere.
 - Every command has a plain mode for agents, and `--json` where it reports results.
@@ -23,6 +24,16 @@ Tested on real hardware, booting from USB and joining Wi-Fi on their own:
 - 15-inch MacBook Pro, 2016 (`MacBookPro13,3`, T1), also signed in to Tailscale
 - 16-inch MacBook Pro, 2019 (`MacBookPro16,1`, T2): built-in keyboard, trackpad and Wi-Fi work, and every `muxtra check --real` row passed
 - 21.5-inch iMac, Mid 2014 (`iMac14,4`, no T chip), also running from a 1 TB USB hard drive: every `muxtra check --real` row passed, `muxtra update` switched slots, and an update whose kernel could not start went back to the working slot after three tries
+
+## What locks protect against
+
+Locks are for AI agents and accidents, so that a Mac running Muxtra keeps starting no matter what an agent does with sudo.
+
+- **The usual tools refuse.** Writing to the boot partition, `bootctl install`, `apt` changing the kernel or removing the bootloader, and new initrds from `update-initramfs` all stop with a message that says how a person unlocks it.
+- **Only you can unlock.** `muxtra unlock` signs a one-time approval on your own Mac with your SSH key (one of the keys in muxtra.toml), and the Mac checks that signature. The private key never leaves your Mac, so an agent on the box cannot approve itself. A new kernel from `muxtra update` carries the same kind of approval.
+- **Getting around it shows.** Muxtra keeps a fingerprint of the boot files each time it writes them, and `muxtra check --real` reports any change it did not make.
+
+What locks are not: a wall against root. Root on the Mac owns its own drive. An agent that sets out to get around the lock (remount the boot partition, edit Muxtra's scripts, write to the drive directly) can, and a determined one could also rewrite the fingerprint, so a clean report means the usual paths held, not that nothing happened. A real wall would need Secure Boot with your own keys, which Intel Macs do not offer (T2 Macs only trust Apple's and Microsoft's keys), or a read-only, verified system slot, which may come later as an option.
 
 ## Goals
 

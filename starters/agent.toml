@@ -22,4 +22,4 @@ agents  = ["claude-code", "codex"]              # sign in with `muxtra claude lo
 
 [boot]
 start  = ["sshd", "tailscaled"]    # background services started at boot
-locked = ["bootloader", "kernel"]  # agents cannot change these until you unlock them
+locked = ["bootloader", "kernel"]  # agents cannot change these until you run `muxtra unlock`
