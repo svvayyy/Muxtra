@@ -22,6 +22,9 @@ image="${1:?Usage: scripts/test-whole-drive.sh path/to/image.img [ssh user]}"
 user="${2:-me}"
 work="$(mktemp -d "${TMPDIR:-/tmp}/muxtra-whole.XXXXXX")"
 qemu_share="$(dirname "$(command -v qemu-system-x86_64)")/../share/qemu"
+# Images have no serial console (on a real Mac that UART belongs to
+# Bluetooth). systemd-boot adds this one from SMBIOS, in virtual Macs only.
+serial_console="type=11,value=io.systemd.boot.kernel-cmdline-extra=console=ttyS0,,115200"
 port=$((20000 + RANDOM % 20000))
 ssh_opts=(-p "$port" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null
   -o LogLevel=ERROR -o BatchMode=yes -o ConnectTimeout=5)
@@ -116,7 +119,8 @@ qemu-system-x86_64 -machine q35 -accel tcg -cpu max -smp 4 -m 2048 \
   -drive "if=pflash,format=raw,file=$work/vars.fd" \
   -drive "if=virtio,file=$work/disk.img,format=raw" \
   -nic "user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:$port-:22" \
-  -display none -monitor none -serial "file:$work/console.log" >/dev/null 2>&1 &
+  -display none -monitor none -serial "file:$work/console.log" \
+  -smbios "$serial_console" >/dev/null 2>&1 &
 qemu_pid=$!
 boot_id() { vm cat /proc/sys/kernel/random/boot_id 2>/dev/null || true; }
 # wait_up [old boot id]: until the Mac answers (from a start after that one).

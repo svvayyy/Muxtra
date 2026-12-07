@@ -24,6 +24,14 @@ pub const BUILDER_SH: &str = include_str!("../assets/builder.sh");
 /// as /usr/sbin/muxtra-slot.
 pub const MUXTRA_SLOT: &str = include_str!("../assets/muxtra-slot");
 
+/// QEMU `-smbios` value that gives a virtual Mac a serial console, which
+/// `muxtra check` reads. Images have none of their own: on a real Mac the
+/// serial port is wired to Bluetooth. systemd-boot appends this SMBIOS
+/// string to the kernel command line, so only virtual Macs get it. QEMU
+/// reads a doubled comma as one comma inside a value.
+pub const VM_SERIAL_CONSOLE: &str =
+    "type=11,value=io.systemd.boot.kernel-cmdline-extra=console=ttyS0,,115200";
+
 /// Size of each system slot (A and B) on the disk image.
 pub const ROOT_SIZE: &str = "4G";
 
@@ -732,6 +740,30 @@ mod tests {
                 "cp: not writing through dangling symlink"
             ]
         );
+    }
+
+    #[test]
+    fn real_macs_get_no_serial_console() {
+        // On a real Mac, ttyS0 is the Bluetooth UART. Only VMs add it.
+        let cmdline = BUILDER_SH
+            .lines()
+            .find(|l| l.starts_with("cmdline=\"root="))
+            .expect("builder.sh sets the kernel command line");
+        assert!(!cmdline.contains("ttyS"), "{cmdline}");
+        assert!(VM_SERIAL_CONSOLE.ends_with("console=ttyS0,,115200"));
+        // A single comma would end QEMU's value there, and QEMU refuses
+        // to start.
+        assert_eq!(VM_SERIAL_CONSOLE.matches(',').count(), 3);
+        for script in [
+            include_str!("../../../scripts/test-rollback.sh"),
+            include_str!("../../../scripts/test-startup-disk.sh"),
+            include_str!("../../../scripts/test-two-drives.sh"),
+            include_str!("../../../scripts/test-unnamed-install.sh"),
+            include_str!("../../../scripts/test-whole-drive.sh"),
+        ] {
+            assert!(script.contains(&format!("serial_console=\"{VM_SERIAL_CONSOLE}\"")));
+            assert!(script.contains("-smbios \"$serial_console\""));
+        }
     }
 
     #[test]

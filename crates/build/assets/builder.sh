@@ -825,10 +825,14 @@ panic "This system slot has no /sbin/init, so it cannot start."
 EOF
 chmod 0755 "$TARGET/etc/initramfs-tools/scripts/init-bottom/muxtra-init"
 
-# Text console on screen and on the serial port, which `muxtra check` reads.
+# Text console on screen only. No serial console: on a real Mac, ttyS0 is
+# the UART wired to the Bluetooth chip, and a console there floods the log
+# with "sysrq" lines and takes the UART away from Bluetooth. Virtual Macs
+# (`muxtra check`, scripts/test-*.sh) add console=ttyS0 through QEMU's
+# SMBIOS, which systemd-boot appends to the command line.
 # panic=10: a kernel that cannot start restarts after 10 seconds instead of
 # stopping, so a broken update uses up its tries.
-cmdline="root=PARTLABEL=muxtra-root-a rw quiet panic=10 console=tty0 console=ttyS0,115200"
+cmdline="root=PARTLABEL=muxtra-root-a rw quiet panic=10 console=tty0"
 if [ "$WITH_WIFI" = 1 ] && [ -n "$WIFI_COUNTRY" ]; then
   # Wi-Fi rules for this country. Some Broadcom chips (2016 MacBook Pro)
   # fail to connect under the default worldwide rules.

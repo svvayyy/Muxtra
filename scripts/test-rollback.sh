@@ -19,6 +19,9 @@ image="${1:?Usage: scripts/test-rollback.sh path/to/image.img [ssh user]}"
 user="${2:-me}"
 work="$(mktemp -d "${TMPDIR:-/tmp}/muxtra-rollback.XXXXXX")"
 qemu_share="$(dirname "$(command -v qemu-system-x86_64)")/../share/qemu"
+# Images have no serial console (on a real Mac that UART belongs to
+# Bluetooth). systemd-boot adds this one from SMBIOS, in virtual Macs only.
+serial_console="type=11,value=io.systemd.boot.kernel-cmdline-extra=console=ttyS0,,115200"
 port=$((20000 + RANDOM % 20000))
 ssh_opts=(-p "$port" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null
   -o LogLevel=ERROR -o BatchMode=yes -o ConnectTimeout=5)
@@ -77,6 +80,7 @@ boot() {
     -drive "if=virtio,file=$work/disk.img,format=raw" \
     -nic "user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:$port-:22" \
     -display none -monitor none -serial "file:$work/console.log" \
+    -smbios "$serial_console" \
     -no-shutdown >/dev/null 2>&1 &
   qemu_pid=$!
 }

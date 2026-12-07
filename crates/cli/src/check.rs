@@ -122,6 +122,8 @@ pub fn run(args: CheckArgs) -> Result<(), Failure> {
         ))
         .args(["-display", "none", "-monitor", "none", "-serial"])
         .arg(format!("file:{}", console.display()))
+        // The image has no serial console of its own (see VM_SERIAL_CONSOLE).
+        .args(["-smbios", muxtra_build::VM_SERIAL_CONSOLE])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(fs::File::create(work.join("qemu.log"))?)
