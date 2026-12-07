@@ -150,6 +150,8 @@ pub fn probe_script(manifest: &Manifest) -> String {
             crate::quote(&pkg)
         ));
     }
+    // Locks: lock-list, lock-unlocked, lock-esp, lock-record, lock-changed.
+    s.push_str("sudo -n /usr/sbin/muxtra-slot locks --facts 2>/dev/null\n");
     // A missing optional tool (like Node on the base starter) leaves the
     // last test false. That is a fact, not a failed probe.
     s.push_str("exit 0\n");
@@ -194,6 +196,103 @@ fn signal_words(dbm: i64) -> &'static str {
         d if d >= -60 => "strong",
         d if d >= -70 => "okay",
         _ => "weak",
+    }
+}
+
+/// Whether the locked kernel and bootloader held (see `locks`).
+fn locks_row(manifest: &Manifest, facts: &BTreeMap<String, String>) -> Check {
+    let fact = |k: &str| facts.get(k).map(String::as_str).unwrap_or("");
+    let list = |k: &str| -> Vec<String> {
+        let mut v: Vec<String> = fact(k)
+            .split(',')
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect();
+        v.sort();
+        v
+    };
+    let mut wanted: Vec<String> = manifest
+        .boot
+        .locked
+        .iter()
+        .map(|l| l.id().to_string())
+        .collect();
+    wanted.sort();
+    wanted.dedup();
+    if wanted.is_empty() {
+        return Check::new("Locks", Status::Pass, "nothing is locked in muxtra.toml");
+    }
+    let names = wanted.join(" and ");
+    if !facts.contains_key("lock-list") {
+        return if fact("sudo") == "pass" {
+            Check::new(
+                "Locks",
+                Status::Untested,
+                "cannot read them: sudo asks for a password",
+            )
+        } else {
+            Check::new(
+                "Locks",
+                Status::Fail,
+                format!(
+                    "muxtra.toml locks the {names}, but this system was built before locks existed. Run `muxtra update`"
+                ),
+            )
+        };
+    }
+    let here = list("lock-list");
+    if here != wanted {
+        let now = if here.is_empty() {
+            "nothing".to_string()
+        } else {
+            format!("the {}", here.join(" and "))
+        };
+        return Check::new(
+            "Locks",
+            Status::Fail,
+            format!(
+                "muxtra.toml locks the {names}, but this system locks {now}. Run `muxtra update`"
+            ),
+        );
+    }
+    let unlocked = fact("lock-unlocked");
+    let changed = fact("lock-changed-detail");
+    if !changed.is_empty() {
+        Check::new(
+            "Locks",
+            Status::Fail,
+            format!(
+                "changed outside Muxtra: {}. If that was not you, `muxtra update` puts a known build back",
+                changed.replace(';', ", ")
+            ),
+        )
+    } else if !unlocked.is_empty() {
+        Check::new(
+            "Locks",
+            Status::Pass,
+            format!(
+                "unlocked on purpose: {}. `muxtra lock` locks it again",
+                unlocked.replace(',', ", ")
+            ),
+        )
+    } else if fact("lock-esp") != "ro" {
+        Check::new(
+            "Locks",
+            Status::Fail,
+            "the boot partition is writable, so the lock is not holding. `muxtra lock` or a restart locks it again",
+        )
+    } else if fact("lock-record") != "yes" {
+        Check::new(
+            "Locks",
+            Status::Fail,
+            "no fingerprint of the boot files yet, so changes cannot be seen. Restart the Mac once",
+        )
+    } else {
+        Check::new(
+            "Locks",
+            Status::Pass,
+            format!("{names} locked, unchanged since Muxtra put them there"),
+        )
     }
 }
 
@@ -420,6 +519,8 @@ pub fn report(
         ),
     });
 
+    out.push(locks_row(manifest, facts));
+
     let memory = fact("memory");
     if !memory.is_empty() {
         let total = fact("memtotal")
@@ -589,7 +690,9 @@ mod tests {
              parts\tmuxtra-efi,muxtra-root-a,muxtra-root-b,muxtra-home\nsudo\tnopass\nservice:ssh\tactive\nservice:tailscaled\tactive\nnode\tv26.13.1\n\
              tailscale\t1.104.7\ntailscale-state\tNeedsLogin\nmosh\tyes\npkg:git\tinstall ok installed\n\
              service:iwd\tactive\nwifi-networks\t1\ninternet\tyes\nmemtotal\t1967\n\
-             agent:claude-code\t2.1.331\nagent:codex\t0.172.0\nagent-in:codex\t1\n",
+             agent:claude-code\t2.1.331\nagent:codex\t0.172.0\nagent-in:codex\t1\n\
+             lock-list\tbootloader,kernel\nlock-unlocked\t\nlock-esp\tro\nlock-record\tyes\n\
+             lock-changed\t\nlock-changed-detail\t\n",
         )
     }
 
@@ -629,6 +732,7 @@ mod tests {
                 "mosh",
                 "Tools",
                 "sudo",
+                "Locks",
                 "Memory",
                 "Disk",
                 "Wi-Fi",
@@ -638,7 +742,7 @@ mod tests {
         let t = tally(&checks);
         assert_eq!(
             (t.passed, t.failed, t.real_mac, t.unsupported),
-            (13, 0, 1, 1)
+            (14, 0, 1, 1)
         );
         let detail = |n: &str| checks.iter().find(|c| c.name == n).unwrap().detail.clone();
         assert_eq!(detail("Claude Code"), "2.1.331, not signed in yet");
@@ -677,6 +781,68 @@ mod tests {
         );
         assert_eq!(detail("Tools").detail, "missing: git");
         assert_eq!(tally(&checks).failed, 3);
+    }
+
+    #[test]
+    fn locks_row_says_whether_they_held() {
+        let (m, p) = setup(AGENT);
+        let locks = |changes: &[(&str, &str)]| {
+            let mut facts = healthy();
+            for (k, v) in changes {
+                facts.insert(k.to_string(), v.to_string());
+            }
+            report(&m, &p, &seen(), &facts)
+                .into_iter()
+                .find(|c| c.name == "Locks")
+                .unwrap()
+        };
+        let ok = locks(&[]);
+        assert_eq!(ok.status, Status::Pass);
+        assert_eq!(
+            ok.detail,
+            "bootloader and kernel locked, unchanged since Muxtra put them there"
+        );
+        let changed = locks(&[
+            ("lock-changed", "kernel"),
+            ("lock-changed-detail", "slot A's initrd"),
+        ]);
+        assert_eq!(changed.status, Status::Fail);
+        assert!(
+            changed
+                .detail
+                .starts_with("changed outside Muxtra: slot A's initrd.")
+        );
+        let open = locks(&[("lock-esp", "rw")]);
+        assert_eq!(open.status, Status::Fail);
+        assert!(open.detail.contains("writable"));
+        let unlocked = locks(&[
+            ("lock-esp", "rw"),
+            ("lock-unlocked", "kernel for 42 more min"),
+        ]);
+        assert_eq!(unlocked.status, Status::Pass);
+        assert!(unlocked.detail.contains("kernel for 42 more min"));
+        let other = locks(&[("lock-list", "kernel")]);
+        assert_eq!(other.status, Status::Fail);
+        assert!(other.detail.contains("this system locks the kernel"));
+        let mut old = healthy();
+        old.retain(|k, _| !k.starts_with("lock-"));
+        let row = |f: &BTreeMap<String, String>| {
+            report(&m, &p, &seen(), f)
+                .into_iter()
+                .find(|c| c.name == "Locks")
+                .unwrap()
+        };
+        assert!(row(&old).detail.contains("before locks existed"));
+        old.insert("sudo".into(), "pass".into());
+        assert_eq!(row(&old).status, Status::Untested);
+        let (none, p2) =
+            setup(&AGENT.replace("locked = [\"bootloader\", \"kernel\"]", "locked = []"));
+        let r = report(&none, &p2, &seen(), &healthy())
+            .into_iter()
+            .find(|c| c.name == "Locks")
+            .unwrap();
+        assert_eq!(r.detail, "nothing is locked in muxtra.toml");
+        assert!(probe_script(&m).contains("muxtra-slot locks --facts"));
     }
 
     fn real_mac() -> BTreeMap<String, String> {
@@ -724,7 +890,7 @@ mod tests {
         );
         assert!(row("Tailscale").detail.contains("muxtra tailscale login"));
         let t = tally(&checks);
-        assert_eq!((t.passed, t.failed, t.untested), (15, 0, 1));
+        assert_eq!((t.passed, t.failed, t.untested), (16, 0, 1));
         assert!(row("Claude Code").detail.contains("muxtra claude login"));
     }
 
