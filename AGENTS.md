@@ -6,6 +6,8 @@ Guidance for AI agents (and people) working on the Muxtra repository itself.
 
 A Linux base for Intel Macs, built for AI agents. A `muxtra.toml` manifest describes a whole system. The `muxtra` command turns it into a Debian image, checks it in a virtual machine, and puts it on a Mac.
 
+Macs that cannot build (Intel Macs, which have no easy QEMU) install a **ready-made image** instead: one per family of Macs (`intel` without a T2 chip, `t2`), built from the same `builder.sh` by the release pipeline and published with each release. `muxtra poof --next-to-macos` (or `--whole-drive`) run on the Mac itself downloads the one for its own version, checks its SHA-256, and writes the person's settings into it. Its first start applies them (see `muxtra-setup`).
+
 ## Layout
 
 | Path | What lives there |
@@ -14,8 +16,11 @@ A Linux base for Intel Macs, built for AI agents. A `muxtra.toml` manifest descr
 | `crates/build` | Turns a manifest into settings for the builder VM, and reads its progress back. No disk or network access. |
 | `crates/build/assets/builder.sh` | Runs inside the hidden Debian VM and writes the disk image. Its `MUXTRA-STEP` markers are read by the CLI. |
 | `crates/build/assets/next-to-macos.sh` | Runs on a Mac running macOS, as root, for `muxtra poof --host --next-to-macos`: makes room, receives the system, sets up the boot partition. Only uses what every Mac has. |
+| `crates/build/assets/muxtra-setup` | The first start of a ready-made image, on the Mac (`/usr/lib/muxtra/setup`): reads the settings the installer wrote on the boot partition (`muxtra/setup/settings`, format in `crates/build/src/setup.rs`), sets up name, user, keys, Wi-Fi and locks before SSH starts, wipes the settings, then builds drivers and sets up the coding agents in the background until done. |
 | `crates/build/assets/muxtra-slot` | Runs on the Mac: installs updates into the other system slot, keeps one boot entry per slot, decides at boot whether an update works, and keeps the kernel, bootloader and SSH settings locked. |
-| `crates/cli` | The `muxtra` command: `new`, `build`, `check`, `poof` (quiet alias `flash`), `update`, `passwd`, `wifi`, `tailscale login`, `claude login`, `codex login` |
+| `crates/cli` | The `muxtra` command: `new`, `build`, `check`, `poof` (quiet alias `flash`), `update`, `passwd`, `wifi`, `tailscale login`, `claude login`, `codex login`, and the hidden `image` (build a family's ready-made image, write settings into a copy) |
+| `npm/`, `scripts/npm-packages.sh` | The npm launcher (`muxtra`) and the per-platform packages (`@muxtra/darwin-arm64`, `@muxtra/darwin-x64`, `@muxtra/linux-x64`) |
+| `.github/workflows/release.yml` | On a version tag (or by hand): builds and tests the ready-made images, builds the CLI for each platform with the images' checksums built in, makes the npm packages, and a DRAFT GitHub release. `npm-publish.yml` publishes to npm, by hand only. |
 | `starters/` | Ready-made manifests that `muxtra new` copies. `agent` is the default, and `base` is just the Muxtra base. |
 | `site/`, `site-src/` | muxtra.dev, deployed by GitHub Pages. Run `scripts/build-site.sh` after changing either. |
 | `third_party/` | Vendored code with its own license. Do not edit without updating its README. |
@@ -37,6 +42,8 @@ After changing `muxtra-slot` or the boot setup, also run `scripts/test-rollback.
 
 Images have no serial console: on a real Mac the serial port is wired to the Bluetooth chip (on a `MacBookPro13,3`, ttyS0 is the ambient light sensor and Bluetooth is on ttyS1). Every virtual Mac (in `muxtra check` and the test scripts) gets one through QEMU's `-smbios` with `VM_SERIAL_CONSOLE` (see `crates/build/src/lib.rs`), which systemd-boot adds to the kernel command line. A new test script that reads the console must pass it too.
 
+`scripts/test-first-start.sh path/to/ready-made.img` (about 10 minutes, needs the internet) proves the first start of a ready-made image: the settings an install writes come up as the right name, user, keys, password, Wi-Fi and locks, the settings and their secrets are gone from the boot partition's blocks and from the system, the coding agents get set up, and `muxtra check` passes. Make the image with `muxtra image build --family intel --out <path>`. After changing `muxtra-setup`, the settings format, or what `builder.sh` does when `FAMILY` is set, run it.
+
 To run all of them at once, use `scripts/test-all-vm.sh` (about 35 minutes, plus 10 for the build). It builds a throwaway test image from the `base` starter, then runs each test against it and prints a summary; one failure does not stop the rest. Set `MUXTRA_TEST_KEY=path/to/private-key` to sign in with a key of your own (its `.pub` goes into the image); without it, the script makes a throwaway key. `--image build/<name>.img` skips the build and tests an image you already have (then `MUXTRA_TEST_KEY` must be a key it accepts), and `--keep` leaves the project and image in place. Every test virtual Mac stops when its test ends.
 
 ## Rules
@@ -51,4 +58,7 @@ To run all of them at once, use `scripts/test-all-vm.sh` (about 35 minutes, plus
 - **Locked means locked.** While the kernel or bootloader is locked, the Mac's boot partition is read-only. Code that runs on the Mac and writes there goes through `muxtra-slot esp-write COMMAND` (or lives in `muxtra-slot`), and after changing boot entries on purpose it runs `muxtra-slot record`. Never weaken a lock to make a test pass. The README section "What locks protect against" says what they do and do not stop; keep it true.
 - **Never force a screen mode the screen does not list.** Do not put `video=<connector>:<mode>` on the kernel command line (in `hardware.rs`, a starter, a test, or by hand on a test Mac) unless that exact mode is in `/sys/class/drm/card*-<connector>/modes` on that Mac. A forced mode the panel does not list can leave the built-in screen switched off after an external screen is plugged in (seen on a `MacBookPro13,3`). Muxtra has no screen-resolution setting; a test pins that no model gets a `video=` option.
 - **Locks stay honest.** The `ssh` lock keeps `/etc/muxtra/ssh/` (the SSH server's only settings, and the keys from muxtra.toml) and the ssh.service drop-in immutable. Code that changes those on purpose unlocks first (`muxtra-slot unlock ssh`, with an approval) or ships them in a new build.
+- **What may not be shared stays out of ready-made images.** Claude Code is downloaded and checksum-checked at the first start, never put in an image. Broadcom's `wl` driver is built at the first start from Debian's source package, on the Macs that need it. Apple's Wi-Fi firmware is never in an image: the installer copies it from that Mac's own macOS. Codex (Apache-2.0) and t2bce (GPL, built from source) may be in an image. No image holds anything personal: no user, keys, Wi-Fi or name beyond `muxtra`.
+- **Settings are secrets.** The settings file holds a password hash and Wi-Fi keys. Never print or log it. The first start copies it to `/var/lib/muxtra/setup` (root only), overwrites and deletes the copy on the boot partition at once, and drops the secrets once they are applied.
+- **The note for agents on the Mac stays true.** Every image puts `/usr/share/muxtra/AGENTS.md` in the user's home as `~/AGENTS.md` (only if there is none). It tells agents what works differently on Muxtra: the slots, the locks, and that while SSH is locked, edits to `/etc/ssh` are ignored and the settings live in `/etc/muxtra/ssh/`. Change it in `builder.sh` when any of that changes.
 - **This repository is public.** No personal names, emails, home network details, or machine nicknames in code, tests, docs, or commit messages. Describe test hardware by Mac model identifier.
