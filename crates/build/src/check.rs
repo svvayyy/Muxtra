@@ -322,6 +322,12 @@ fn locks_row(manifest: &Manifest, facts: &BTreeMap<String, String>) -> Check {
             Status::Fail,
             "the SSH settings can be changed, so that lock is not holding. `muxtra lock` or a restart locks them again",
         )
+    } else if fact("lock-own") == "open" {
+        Check::new(
+            "Locks",
+            Status::Fail,
+            "the list of locks can be changed, so the locks are not holding. A restart locks it again",
+        )
     } else if !unlocked.is_empty() {
         Check::new(
             "Locks",

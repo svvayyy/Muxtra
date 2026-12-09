@@ -364,6 +364,16 @@ lock_own_files() {
   for f in "$LOCKED_LIST" "$APPROVERS"; do [ -f "$f" ] && files+=("$f"); done
   set_immutable + "${files[@]}"
 }
+# Whether the lock list (and the approvers, if any) are unchangeable.
+own_files_held() {
+  local f n=0
+  for f in "$LOCKED_LIST" "$APPROVERS"; do
+    [ -f "$f" ] || continue
+    is_immutable "$f" || return 1
+    n=$((n + 1))
+  done
+  [ "$n" -gt 0 ]
+}
 # At every start while SSH is locked: a disabled or masked SSH server is
 # turned back on, so a restart is a way back in.
 ssh_service_on() {
@@ -498,6 +508,7 @@ cmd_lock() {
     systemctl stop "muxtra-relock-$m.timer" >/dev/null 2>&1 || true
     is_locked kernel && [ "$m" = kernel ] && hold_kernels hold
   done
+  anything_locked && lock_own_files
   if is_locked ssh; then
     ssh_lock_files +
     /usr/sbin/sshd -t -f "$SSH_DIR/sshd_config" >/dev/null 2>&1 \
@@ -552,6 +563,7 @@ cmd_locks() {
     printf 'lock-changed\t%s\n' "$(IFS=,; echo "${changed[*]}")"
     printf 'lock-changed-detail\t%s\n' "$(IFS=';'; echo "${detail[*]}")"
     printf 'lock-ssh\t%s\n' "$ssh"
+    printf 'lock-own\t%s\n' "$(own_files_held && echo held || echo open)"
     return 0
   fi
   if [ ${#list[@]} -eq 0 ]; then
