@@ -316,10 +316,20 @@ if [ -n "${names:-}" ]; then
   for item in $names; do
     IFS="$IFS_SAVE"
     uuid="${item%%:*}"; rest="${item#*:}"; label="${rest%%:*}"; type="${rest#*:}"
-    i=0
-    while [ ! -e "/dev/disk/by-partuuid/$uuid" ] && [ $i -lt 30 ]; do sleep 1; i=$((i + 1)); done
-    [ -e "/dev/disk/by-partuuid/$uuid" ] || continue
-    part=$(readlink -f "/dev/disk/by-partuuid/$uuid"); part=${part##*/}
+    # Naming a partition makes the kernel read the table again, and udev
+    # takes the partitions away and back for a moment: wait until this one
+    # is really there.
+    udevadm settle --timeout=10 >/dev/null 2>&1 || true
+    i=0 part=""
+    while [ $i -lt 30 ]; do
+      part=$(readlink -f "/dev/disk/by-partuuid/$uuid" 2>/dev/null) || part=""
+      part=${part##*/}
+      [ -n "$part" ] && [ -r "/sys/class/block/$part/partition" ] && [ -r "/sys/class/block/$part/uevent" ] && break
+      part=""
+      sleep 1
+      i=$((i + 1))
+    done
+    [ -n "$part" ] || continue
     disk=$(readlink -f "/sys/class/block/$part/.."); disk=${disk##*/}
     num=$(cat "/sys/class/block/$part/partition")
     current=""
