@@ -205,6 +205,9 @@ jobs:
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          # The release notes list the commits since the last tag.
+          fetch-depth: 0
       - uses: actions/download-artifact@v8
         with:
           path: assets
@@ -217,7 +220,8 @@ jobs:
           cat SHA256SUMS
       - name: Make the draft release
         run: |
-          notes="$(git log --format='- %s' "$(git describe --tags --abbrev=0 HEAD^ 2>/dev/null || git rev-list --max-parents=0 HEAD)"..HEAD)"
+          since="$(git describe --tags --abbrev=0 HEAD^ 2>/dev/null || true)"
+          if [ -n "$since" ]; then notes="$(git log --format='- %s' "$since"..HEAD)"; else notes="$(git log --format='- %s' HEAD)"; fi
           prerelease=""
           case "$VERSION" in *-*) prerelease="--prerelease" ;; esac
           gh release create "v$VERSION" --draft $prerelease --target "$GITHUB_SHA" \
