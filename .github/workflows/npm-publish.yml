@@ -1,0 +1,76 @@
+name: Publish to npm
+
+# Manual only, and only after a person has published the GitHub release.
+# Takes the npm packages attached to that release (the release's own
+# programs, with the image checksums built in), checks them against the
+# release's SHA256SUMS, and publishes them:
+# @muxtra/<platform> first, then muxtra. Every version is published under
+# the "beta" tag; "latest" moves only when the box below is ticked.
+#
+# Runs in the "npm" environment: give it required reviewers in the
+# repository settings (Environments), and the NPM_TOKEN secret there.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to publish, like 1.0.0-beta.1 (its GitHub release must be published)"
+        required: true
+      also_latest:
+        description: "Also point the latest tag at it"
+        type: boolean
+        default: true
+      confirm:
+        description: "Type publish to confirm"
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    if: inputs.confirm == 'publish'
+    runs-on: ubuntu-24.04
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      VERSION: ${{ inputs.version }}
+      GH_TOKEN: ${{ github.token }}
+      NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: v${{ inputs.version }}
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+
+      - name: The release must be published
+        run: |
+          state="$(gh release view "v$VERSION" --json isDraft --jq .isDraft)"
+          [ "$state" = false ] || { echo "The GitHub release v$VERSION is still a draft. Publish it first." >&2; exit 1; }
+
+      - name: Get the packages from the release, checked against its SHA256SUMS
+        run: |
+          mkdir npm-out && cd npm-out
+          gh release download "v$VERSION" --pattern '*.tgz' --pattern SHA256SUMS
+          for f in muxtra-linux-x64 muxtra-darwin-arm64 muxtra-darwin-x64 muxtra; do
+            grep -q " $f-$VERSION.tgz\$" SHA256SUMS || { echo "SHA256SUMS does not list $f-$VERSION.tgz." >&2; exit 1; }
+          done
+          grep '\.tgz$' SHA256SUMS | sha256sum --check --strict
+          ls -l
+
+      - name: Publish
+        run: |
+          for p in linux-x64 darwin-arm64 darwin-x64; do
+            npm publish "npm-out/muxtra-$p-$VERSION.tgz" --access public --tag beta --provenance
+          done
+          npm publish "npm-out/muxtra-$VERSION.tgz" --access public --tag beta --provenance
+          if [ "${{ inputs.also_latest }}" = true ]; then
+            npm dist-tag add "muxtra@$VERSION" latest
+          fi
+          npm view muxtra dist-tags

@@ -1,0 +1,213 @@
+name: Release
+
+# On a version tag (v1.0.0-beta.1), or by hand on any branch: builds and
+# tests the ready-made images, builds the muxtra command for each platform
+# with the images' checksums built in, and puts everything in a DRAFT
+# GitHub release. Nothing is published: a person looks at the draft and
+# publishes it. npm has its own, manual workflow (npm-publish.yml).
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      draft_release:
+        description: "Also make a draft GitHub release (a test run on a branch only needs the artifacts)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Read the version
+        id: v
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if [ "${GITHUB_REF_TYPE}" = tag ] && [ "${GITHUB_REF_NAME}" != "v$version" ]; then
+            echo "The tag ${GITHUB_REF_NAME} does not match the version in Cargo.toml ($version)." >&2
+            exit 1
+          fi
+
+  images:
+    needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        family: [intel, t2]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    outputs:
+      sha256-intel: ${{ steps.pack.outputs.sha256-intel }}
+      sha256-t2: ${{ steps.pack.outputs.sha256-t2 }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Let QEMU use KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -l /dev/kvm
+
+      - name: Install QEMU and tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends qemu-system-x86 qemu-utils ovmf xorriso zstd
+
+      - name: Install the pinned Rust toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - name: Build muxtra
+        run: cargo build --release --locked
+
+      - name: Build the ${{ matrix.family }} image
+        run: |
+          mkdir -p out
+          target/release/muxtra image build --family "${{ matrix.family }}" --out "out/muxtra-$VERSION-${{ matrix.family }}.img" --yes
+
+      - name: Test its first start in a virtual Mac
+        run: |
+          # The image is for a whole family; the test sets it up as a
+          # MacBookPro13,3 would be (the first start is the same for both).
+          scripts/test-first-start.sh "out/muxtra-$VERSION-${{ matrix.family }}.img"
+
+      - name: Pack
+        id: pack
+        run: |
+          f="out/muxtra-$VERSION-${{ matrix.family }}.img"
+          du -h --apparent-size "$f"; du -h "$f"
+          zstd -q -T0 -19 --rm "$f" -o "$f.zst"
+          ls -l "$f.zst"
+          sum="$(sha256sum "$f.zst" | cut -d' ' -f1)"
+          echo "sha256-${{ matrix.family }}=$sum" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: image-${{ matrix.family }}
+          path: out/*.img.zst
+          compression-level: 0
+          retention-days: 7
+
+  cli:
+    needs: [version, images]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - npm: linux-x64
+            target: x86_64-unknown-linux-gnu
+            os: ubuntu-24.04
+          - npm: darwin-arm64
+            target: aarch64-apple-darwin
+            os: macos-latest
+          - npm: darwin-x64
+            target: x86_64-apple-darwin
+            os: macos-latest
+    runs-on: ${{ matrix.os }}
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      # Built into the command: it checks a downloaded image against these.
+      MUXTRA_IMAGE_SHA256_INTEL: ${{ needs.images.outputs.sha256-intel }}
+      MUXTRA_IMAGE_SHA256_T2: ${{ needs.images.outputs.sha256-t2 }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install the pinned Rust toolchain
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustup target add "${{ matrix.target }}"
+
+      - name: Test
+        if: matrix.target != 'x86_64-apple-darwin'
+        run: cargo test --locked
+
+      - name: Build
+        run: |
+          [ ${#MUXTRA_IMAGE_SHA256_INTEL} = 64 ] && [ ${#MUXTRA_IMAGE_SHA256_T2} = 64 ] \
+            || { echo "The image checksums are missing." >&2; exit 1; }
+          cargo build --release --locked --target "${{ matrix.target }}"
+          bin="target/${{ matrix.target }}/release/muxtra"
+          file "$bin"
+          mkdir -p dist
+          cp "$bin" dist/muxtra
+          tar -C dist -czf "dist/muxtra-$VERSION-${{ matrix.npm }}.tar.gz" muxtra
+          mv dist/muxtra "dist/muxtra-${{ matrix.npm }}"
+
+      - name: Run it
+        if: matrix.target != 'x86_64-apple-darwin' || runner.arch == 'X64'
+        run: dist/muxtra-${{ matrix.npm }} --version
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: cli-${{ matrix.npm }}
+          path: dist/*
+          retention-days: 7
+
+  npm-packages:
+    needs: [version, cli]
+    runs-on: ubuntu-24.04
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: cli-*
+          path: cli
+          merge-multiple: true
+      - name: Make the npm packages (not published)
+        run: scripts/npm-packages.sh "$VERSION" cli npm-out
+      - name: Try the package on this machine
+        run: |
+          mkdir -p /tmp/try && cd /tmp/try
+          npm init -y >/dev/null
+          npm install --no-audit --no-fund "$GITHUB_WORKSPACE"/npm-out/muxtra-linux-x64-"$VERSION".tgz "$GITHUB_WORKSPACE"/npm-out/muxtra-"$VERSION".tgz
+          npx muxtra --version
+      - uses: actions/upload-artifact@v7
+        with:
+          name: npm-packages
+          path: npm-out/*.tgz
+          retention-days: 30
+
+  draft-release:
+    needs: [version, images, cli, npm-packages]
+    if: github.ref_type == 'tag' || inputs.draft_release
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: assets
+          merge-multiple: true
+      - name: Checksums
+        run: |
+          cd assets
+          rm -f muxtra-linux-x64 muxtra-darwin-arm64 muxtra-darwin-x64
+          sha256sum -- * > SHA256SUMS
+          cat SHA256SUMS
+      - name: Make the draft release
+        run: |
+          notes="$(git log --format='- %s' "$(git describe --tags --abbrev=0 HEAD^ 2>/dev/null || git rev-list --max-parents=0 HEAD)"..HEAD)"
+          prerelease=""
+          case "$VERSION" in *-*) prerelease="--prerelease" ;; esac
+          gh release create "v$VERSION" --draft $prerelease --target "$GITHUB_SHA" \
+            --title "Muxtra $VERSION" --notes "$notes" assets/*

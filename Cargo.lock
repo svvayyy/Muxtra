@@ -296,7 +296,7 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
 name = "muxtra"
-version = "0.1.0"
+version = "1.0.0-beta.1"
 dependencies = [
  "clap",
  "libc",
@@ -313,7 +313,7 @@ dependencies = [
 
 [[package]]
 name = "muxtra-build"
-version = "0.1.0"
+version = "1.0.0-beta.1"
 dependencies = [
  "muxtra-manifest",
  "pbkdf2",
@@ -323,7 +323,7 @@ dependencies = [
 
 [[package]]
 name = "muxtra-manifest"
-version = "0.1.0"
+version = "1.0.0-beta.1"
 dependencies = [
  "serde",
  "toml",
