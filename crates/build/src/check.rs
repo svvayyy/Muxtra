@@ -88,6 +88,7 @@ pub fn probe_script(manifest: &Manifest) -> String {
          fact model \"$(cat /sys/class/dmi/id/product_name 2>/dev/null)\"\n\
          timeout 5 bash -c '</dev/tcp/deb.debian.org/443' 2>/dev/null && fact internet yes\n\
          ping -c 1 -W 2 127.0.0.1 >/dev/null 2>&1 && fact ping yes || fact ping no\n\
+         [ -c /dev/tty1 ] && fact screen-off \"$(cat /sys/module/kernel/parameters/consoleblank 2>/dev/null)\"\n\
          sudo -n true 2>/dev/null && fact sudo nopass || fact sudo pass\n",
     );
     for service in &manifest.boot.start {
@@ -651,6 +652,7 @@ pub fn report(
             )
         },
     );
+    out.push(screen_row(manifest, fact("screen-off")));
 
     let network = &manifest.modules.network;
     if network.contains(&Network::Wifi) {
@@ -767,6 +769,63 @@ pub fn report(
     out
 }
 
+/// When the screen turns off, against `hardware.screen_off_minutes`.
+/// `seconds` is what the running kernel says (its `consoleblank`): how long
+/// the console waits with no typing before it turns the screen off, 0 for
+/// never. Empty when the system has no screen console, which Muxtra then
+/// leaves alone too.
+fn screen_row(manifest: &Manifest, seconds: &str) -> Check {
+    const NAME: &str = "Screen";
+    let after = |secs: u64| {
+        if secs.is_multiple_of(60) {
+            format!("after {} min without typing", secs / 60)
+        } else {
+            format!("after {secs} s without typing")
+        }
+    };
+    let want = u64::try_from(manifest.hardware.screen_off_minutes).unwrap_or(0) * 60;
+    let Ok(got) = seconds.trim().parse::<u64>() else {
+        return Check::new(
+            NAME,
+            Status::Untested,
+            "this system does not say when its screen turns off",
+        );
+    };
+    match (want, got) {
+        (0, 0) => Check::new(
+            NAME,
+            Status::Pass,
+            "stays on, as muxtra.toml asks (hardware.screen_off_minutes)",
+        ),
+        (w, g) if w == g => Check::new(NAME, Status::Pass, format!("turns off {}", after(g))),
+        (0, g) => Check::new(
+            NAME,
+            Status::Fail,
+            format!(
+                "turns off {}, but muxtra.toml keeps it on (hardware.screen_off_minutes). `muxtra update` applies it",
+                after(g)
+            ),
+        ),
+        (w, 0) => Check::new(
+            NAME,
+            Status::Fail,
+            format!(
+                "stays on, but should turn off {}. `muxtra update` applies it",
+                after(w)
+            ),
+        ),
+        (w, g) => Check::new(
+            NAME,
+            Status::Fail,
+            format!(
+                "turns off {}, but should turn off {}. `muxtra update` applies it",
+                after(g),
+                after(w)
+            ),
+        ),
+    }
+}
+
 /// Wi-Fi power saving on a real Mac, against `hardware.wifi_power_save`.
 fn wifi_power_row(manifest: &Manifest, state: &str) -> Check {
     const NAME: &str = "Wi-Fi power saving";
@@ -847,6 +906,7 @@ mod tests {
              parts\tmuxtra-efi,muxtra-root-a,muxtra-root-b,muxtra-home\nsudo\tnopass\nservice:ssh\tactive\nservice:tailscaled\tactive\nnode\tv26.13.1\n\
              tailscale\t1.104.7\ntailscale-state\tNeedsLogin\nmosh\tyes\npkg:git\tinstall ok installed\n\
              service:iwd\tactive\nwifi-networks\t1\ninternet\tyes\nping\tyes\nmemtotal\t1967\n\
+             screen-off\t600\n\
              agent:claude-code\t2.1.331\nagent:codex\t0.172.0\nagent-in:codex\t1\n\
              lock-list\tbootloader,kernel,ssh\nlock-unlocked\t\nlock-esp\tro\nlock-record\tyes\n\
              lock-changed\t\nlock-changed-detail\t\nlock-ssh\theld\n",
@@ -893,6 +953,7 @@ mod tests {
                 "Locks",
                 "Memory",
                 "Disk",
+                "Screen",
                 "Wi-Fi",
                 "Thunderbolt"
             ]
@@ -900,12 +961,17 @@ mod tests {
         let t = tally(&checks);
         assert_eq!(
             (t.passed, t.failed, t.real_mac, t.unsupported),
-            (15, 0, 1, 1)
+            (16, 0, 1, 1)
         );
         let detail = |n: &str| checks.iter().find(|c| c.name == n).unwrap().detail.clone();
         assert_eq!(detail("Claude Code"), "2.1.331, not signed in yet");
         assert_eq!(detail("Codex"), "0.172.0, signed in");
+        assert_eq!(detail("Screen"), "turns off after 10 min without typing");
         let script = probe_script(&m);
+        // Asked only where there is a screen console to set, as on the Mac.
+        assert!(script.contains(
+            "[ -c /dev/tty1 ] && fact screen-off \"$(cat /sys/module/kernel/parameters/consoleblank 2>/dev/null)\"\n"
+        ));
         assert!(script.contains("fact agent:claude-code"));
         assert!(script.contains("codex login status"));
         let tb = checks.iter().find(|c| c.name == "Thunderbolt").unwrap();
@@ -1097,8 +1163,9 @@ mod tests {
         );
         assert!(row("Tailscale").detail.contains("muxtra tailscale login"));
         let t = tally(&checks);
-        assert_eq!((t.passed, t.failed, t.untested), (18, 0, 1));
+        assert_eq!((t.passed, t.failed, t.untested), (19, 0, 1));
         assert_eq!(row("Ping").status, Status::Pass);
+        assert_eq!(row("Screen").status, Status::Pass);
         assert_eq!(row("Wi-Fi power saving").status, Status::Pass);
         // Not asked for, so no Bluetooth row.
         assert!(!checks.iter().any(|c| c.name == "Bluetooth"));
@@ -1153,6 +1220,62 @@ mod tests {
         let script = probe_script(&m);
         assert!(script.contains("get power_save"));
         assert!(script.contains("fact ping yes"));
+    }
+
+    #[test]
+    fn screen_row_compares_the_kernel_with_muxtra_toml() {
+        let row = |text: &str, seconds: Option<&str>, real: bool| {
+            let (m, p) = setup(text);
+            let mut facts = if real { real_mac() } else { healthy() };
+            match seconds {
+                Some(s) => facts.insert("screen-off".into(), s.into()),
+                None => facts.remove("screen-off"),
+            };
+            let seen = if real { real_seen() } else { seen() };
+            report(&m, &p, &seen, &facts)
+                .into_iter()
+                .find(|c| c.name == "Screen")
+                .expect("every report has a Screen row")
+        };
+        let set = |minutes: i64| format!("{AGENT}\n[hardware]\nscreen_off_minutes = {minutes}\n");
+        for real in [false, true] {
+            let usual = row(AGENT, Some("600"), real);
+            assert_eq!(usual.status, Status::Pass);
+            assert_eq!(usual.detail, "turns off after 10 min without typing");
+            let never = row(&set(0), Some("0"), real);
+            assert_eq!(never.status, Status::Pass);
+            assert_eq!(
+                never.detail,
+                "stays on, as muxtra.toml asks (hardware.screen_off_minutes)"
+            );
+            assert_eq!(
+                row(&set(1), Some("60"), real).detail,
+                "turns off after 1 min without typing"
+            );
+            // A system from before this setting: its screen never turns off.
+            let old = row(AGENT, Some("0"), real);
+            assert_eq!(old.status, Status::Fail);
+            assert_eq!(
+                old.detail,
+                "stays on, but should turn off after 10 min without typing. `muxtra update` applies it"
+            );
+            let changed = row(&set(0), Some("600"), real);
+            assert_eq!(changed.status, Status::Fail);
+            assert_eq!(
+                changed.detail,
+                "turns off after 10 min without typing, but muxtra.toml keeps it on (hardware.screen_off_minutes). `muxtra update` applies it"
+            );
+            let other = row(&set(30), Some("90"), real);
+            assert_eq!(other.status, Status::Fail);
+            assert_eq!(
+                other.detail,
+                "turns off after 90 s without typing, but should turn off after 30 min without typing. `muxtra update` applies it"
+            );
+            // A kernel with no console to ask is not a failure.
+            for silent in [None, Some("")] {
+                assert_eq!(row(AGENT, silent, real).status, Status::Untested);
+            }
+        }
     }
 
     #[test]
