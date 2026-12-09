@@ -14,6 +14,7 @@ pub mod disk;
 pub mod hardware;
 pub mod locks;
 pub mod next_to_macos;
+pub mod setup;
 pub mod slots;
 pub mod tailscale;
 pub mod wifi;
@@ -123,6 +124,30 @@ pub struct Inputs {
 
 /// Works out every setting for the builder.
 pub fn plan(manifest: &Manifest, inputs: &Inputs) -> Result<Plan, PlanError> {
+    plan_with(manifest, inputs, None)
+}
+
+/// The settings for a ready-made image for a whole family of Macs: the
+/// agent starter's modules, every family member's firmware and drivers,
+/// and no user, keys, name or Wi-Fi (the first start sets those up from
+/// the settings the installer writes; see [`setup`]).
+pub fn plan_family(family: setup::Family, version: &str) -> Plan {
+    const AGENT: &str = include_str!("../../../starters/agent.toml");
+    let model = match family {
+        setup::Family::Intel => "MacBookPro13,3",
+        setup::Family::T2 => "MacBookPro16,1",
+    };
+    let manifest = Manifest::parse(&AGENT.replace("iMac14,4", model))
+        .expect("the agent starter is a valid manifest");
+    plan_with(&manifest, &Inputs::default(), Some((family, version)))
+        .expect("the agent starter always plans")
+}
+
+fn plan_with(
+    manifest: &Manifest,
+    inputs: &Inputs,
+    family: Option<(setup::Family, &str)>,
+) -> Result<Plan, PlanError> {
     let remote = &manifest.modules.remote;
     let network = &manifest.modules.network;
     let has = |r: Remote| remote.contains(&r);
@@ -138,19 +163,20 @@ pub fn plan(manifest: &Manifest, inputs: &Inputs) -> Result<Plan, PlanError> {
             )));
         }
     }
-    if manifest.user.password && inputs.password_hash.is_none() {
+    if family.is_none() && manifest.user.password && inputs.password_hash.is_none() {
         return Err(PlanError(
             "muxtra.toml says there is a password, but muxtra.secrets has none. Run `muxtra passwd` to set it again, or `muxtra passwd --remove`.".to_string(),
         ));
     }
     let t2 = hardware::is_t2(&manifest.system.mac);
-    if t2 && network.contains(&Network::Wifi) && inputs.apple_firmware.is_none() {
+    if family.is_none() && t2 && network.contains(&Network::Wifi) && inputs.apple_firmware.is_none()
+    {
         let model = hardware::lookup(&manifest.system.mac).map_or("This Mac", |m| m.name);
         return Err(PlanError(format!(
             "Wi-Fi on this Mac ({model}) needs Apple's firmware, which only its macOS has. While it still runs macOS, run `muxtra firmware --from <that Mac>`, then build again."
         )));
     }
-    if has(Remote::Ssh) && inputs.ssh_keys.is_empty() {
+    if family.is_none() && has(Remote::Ssh) && inputs.ssh_keys.is_empty() {
         return Err(PlanError(
             "SSH is on but there are no keys to let you in.".to_string(),
         ));
@@ -170,7 +196,8 @@ pub fn plan(manifest: &Manifest, inputs: &Inputs) -> Result<Plan, PlanError> {
     if has(Remote::Ssh) {
         add("openssh-server");
     }
-    if manifest.hardware.bluetooth {
+    if manifest.hardware.bluetooth || family.is_some() {
+        // Ready-made images carry it, off unless the settings turn it on.
         add("bluez");
     }
     if has(Remote::Mosh) {
@@ -216,7 +243,12 @@ pub fn plan(manifest: &Manifest, inputs: &Inputs) -> Result<Plan, PlanError> {
 
     let mut label: Vec<String> = remote.iter().map(|r| remote_name(*r).to_string()).collect();
     label.extend(manifest.modules.tools.iter().cloned());
-    label.extend(manifest.modules.agents.iter().map(|a| a.name().to_string()));
+    if family.is_some() {
+        // Claude Code may not be shared: the first start downloads it.
+        label.push("Codex (Claude Code comes at the first start)".to_string());
+    } else {
+        label.extend(manifest.modules.agents.iter().map(|a| a.name().to_string()));
+    }
     let modules_label = if label.is_empty() {
         "none".to_string()
     } else {
@@ -235,10 +267,26 @@ pub fn plan(manifest: &Manifest, inputs: &Inputs) -> Result<Plan, PlanError> {
     let mut var = |name: &str, value: &str| {
         config.push_str(&format!("{name}={}\n", quote(value)));
     };
+    var("FAMILY", family.map_or("", |(f, _)| f.id()));
+    var("IMAGE_VERSION", family.map_or("", |(_, v)| v));
     var("DEBIAN", &manifest.base.debian);
-    var("HOST_NAME", &manifest.system.name);
+    var(
+        "HOST_NAME",
+        if family.is_some() {
+            "muxtra"
+        } else {
+            &manifest.system.name
+        },
+    );
     var("MAC_MODEL", &manifest.system.mac);
-    var("USER_NAME", &manifest.user.name);
+    var(
+        "USER_NAME",
+        if family.is_some() {
+            ""
+        } else {
+            &manifest.user.name
+        },
+    );
     var(
         "PASSWORD_HASH",
         inputs.password_hash.as_deref().unwrap_or(""),
@@ -277,14 +325,20 @@ pub fn plan(manifest: &Manifest, inputs: &Inputs) -> Result<Plan, PlanError> {
         .map(|a| a.id().to_string())
         .collect();
     config.push_str(&format!("AGENTS=({})\n", quote_list(&agent_ids)));
-    let hw_packages: Vec<String> = hardware::packages(&manifest.system.mac)
-        .into_iter()
-        .map(str::to_string)
-        .collect();
-    let early: Vec<String> = hardware::early_modules(&manifest.system.mac)
-        .iter()
-        .map(|m| m.to_string())
-        .collect();
+    let hw_packages: Vec<String> = match family {
+        Some((f, _)) => setup::family_packages(f),
+        None => hardware::packages(&manifest.system.mac),
+    }
+    .into_iter()
+    .map(str::to_string)
+    .collect();
+    let early: Vec<String> = match family {
+        Some((f, _)) => setup::family_early_modules(f),
+        None => hardware::early_modules(&manifest.system.mac).to_vec(),
+    }
+    .iter()
+    .map(|m| m.to_string())
+    .collect();
     config.push_str(&format!("HW_PACKAGES=({})\n", quote_list(&hw_packages)));
     let t2 = hardware::is_t2(&manifest.system.mac);
     config.push_str(&format!("WITH_T2BCE={}\n", quote(flag(t2))));
@@ -292,7 +346,11 @@ pub fn plan(manifest: &Manifest, inputs: &Inputs) -> Result<Plan, PlanError> {
         config.push_str(&format!("T2BCE_COMMIT={}\n", quote(hardware::T2BCE_COMMIT)));
         config.push_str(&format!("T2BCE_SHA256={}\n", quote(hardware::T2BCE_SHA256)));
     }
-    let kernel_args = hardware::kernel_args(&manifest.system.mac).join(" ");
+    let kernel_args = match family {
+        Some((f, _)) => setup::family_kernel_args(f),
+        None => hardware::kernel_args(&manifest.system.mac),
+    }
+    .join(" ");
     config.push_str(&format!("KERNEL_ARGS={}\n", quote(&kernel_args)));
     config.push_str(&format!(
         "APPLE_FIRMWARE={}\n",
@@ -318,6 +376,7 @@ pub fn plan(manifest: &Manifest, inputs: &Inputs) -> Result<Plan, PlanError> {
     let country = inputs
         .wifi_country
         .as_deref()
+        .filter(|_| family.is_none())
         .filter(|c| c.len() == 2 && c.chars().all(|ch| ch.is_ascii_uppercase()))
         .unwrap_or("");
     config.push_str(&format!("WIFI_COUNTRY={}\n", quote(country)));
@@ -343,6 +402,7 @@ pub fn fingerprint(plan: &Plan) -> String {
         plan.config_sh.as_bytes(),
         BUILDER_SH.as_bytes(),
         MUXTRA_SLOT.as_bytes(),
+        setup::SETUP_SH.as_bytes(),
         &IMAGE_BYTES.to_le_bytes(),
     ] {
         for byte in part {
@@ -356,7 +416,7 @@ pub fn fingerprint(plan: &Plan) -> String {
 }
 
 /// `node` means the current LTS. `node@24` pins a major version.
-fn node_version(tool: &str) -> Result<Option<u32>, PlanError> {
+pub(crate) fn node_version(tool: &str) -> Result<Option<u32>, PlanError> {
     if tool == "node" || tool == "nodejs" {
         return Ok(Some(NODE_LTS));
     }
@@ -374,7 +434,7 @@ fn node_version(tool: &str) -> Result<Option<u32>, PlanError> {
 
 /// Debian package names: lowercase letters, digits, and `+ - .`, starting
 /// with a letter or digit, at least two characters.
-fn is_package_name(name: &str) -> bool {
+pub(crate) fn is_package_name(name: &str) -> bool {
     name.len() >= 2
         && name
             .chars()
@@ -385,7 +445,7 @@ fn is_package_name(name: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "+-.".contains(c))
 }
 
-fn remote_name(remote: Remote) -> &'static str {
+pub(crate) fn remote_name(remote: Remote) -> &'static str {
     match remote {
         Remote::Ssh => "ssh",
         Remote::Mosh => "mosh",
@@ -427,12 +487,17 @@ write_files:
     permissions: "0755"
     encoding: b64
     content: {}
+  - path: /root/muxtra/muxtra-setup
+    permissions: "0755"
+    encoding: b64
+    content: {}
 runcmd:
   - [bash, -c, "/root/muxtra/builder.sh 2>&1 | tee /dev/console; echo MUXTRA-RESULT ${{PIPESTATUS[0]}} > /dev/console; sync; poweroff"]
 "#,
         base64(BUILDER_SH.as_bytes()),
         base64(config_sh.as_bytes()),
-        base64(MUXTRA_SLOT.as_bytes())
+        base64(MUXTRA_SLOT.as_bytes()),
+        base64(setup::SETUP_SH.as_bytes())
     )
 }
 

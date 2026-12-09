@@ -7,6 +7,13 @@
 #
 # Lines starting with MUXTRA-STEP are progress markers that `muxtra build`
 # reads from the serial console. Keep them stable.
+#
+# With FAMILY set (intel or t2), it builds a ready-made image for a whole
+# family of Macs instead: no user, keys, name or Wi-Fi in it, a placeholder
+# for the settings the installer writes on the boot partition, and the
+# first-start setup that applies them (/usr/lib/muxtra/setup). What may not
+# be shared built is left out: Claude Code is downloaded at the first start,
+# and Broadcom's wl driver is built there from Debian's source package.
 
 set -euo pipefail
 shopt -s nullglob
@@ -87,6 +94,25 @@ mount -t sysfs sys "$TARGET/sys"
 mount -t tmpfs tmpfs "$TARGET/run"
 mkdir -p "$TARGET/boot/efi"
 mount -o umask=0077 "$OUT-part1" "$TARGET/boot/efi"
+if [ -n "$FAMILY" ]; then
+  # The settings placeholder is the first file on the empty boot
+  # partition, so it sits in one piece: the installer can write the
+  # settings into an image by finding it, without a FAT driver.
+  # It names the family, so a ready-made image for the wrong Mac is
+  # refused before it is installed.
+  install -d "$TARGET/boot/efi/muxtra/setup"
+  magic="muxtra-setup-placeholder 1 $FAMILY"
+  { printf '%s\n' "$magic"; head -c $((65536 - ${#magic} - 2)) /dev/zero | tr '\0' ' '; printf '\n'; } \
+    > "$TARGET/boot/efi/muxtra/setup/settings"
+  [ "$(stat -c %s "$TARGET/boot/efi/muxtra/setup/settings")" = 65536 ] \
+    || { echo "The settings placeholder came out the wrong size." >&2; exit 1; }
+  sync
+  blockdev --flushbufs "$OUT-part1"
+  at=$(grep -obUa "$magic" "$OUT-part1" | head -n 1 | cut -d: -f1)
+  [ -n "$at" ] && dd if="$OUT-part1" iflag=skip_bytes,count_bytes skip="$at" count=65536 status=none \
+    | cmp -s - "$TARGET/boot/efi/muxtra/setup/settings" \
+    || { echo "The settings placeholder is not in one piece on the boot partition." >&2; exit 1; }
+fi
 mount "$OUT-part4" "$TARGET/home"
 rmdir "$TARGET/home/lost+found"
 # DNS for the build. The final link to systemd-resolved is set in step 7.
@@ -115,6 +141,19 @@ fi
 if [ ${#extra[@]} -gt 0 ]; then
   apt_target update -qq
   apt_target install -y -qq "${extra[@]}" >/dev/null
+fi
+if [ "$FAMILY" = intel ]; then
+  # Broadcom's wl driver (BCM4360 and friends) may not be shared built.
+  # Debian's source package, DKMS and the kernel headers go in as packages,
+  # not installed: the first start installs and builds them on the Macs
+  # that need wl.
+  apt_target update -qq
+  install -d "$TARGET/var/cache/muxtra/wl"
+  apt_target install --download-only -y -qq -o Dir::Cache::Archives=/var/cache/muxtra/wl \
+    broadcom-sta-dkms linux-headers-amd64 >/dev/null
+  rm -rf "$TARGET/var/cache/muxtra/wl/partial" "$TARGET/var/cache/muxtra/wl/lock"
+  ls "$TARGET"/var/cache/muxtra/wl/broadcom-sta-dkms_*.deb >/dev/null 2>&1 \
+    || { echo "Could not fetch Broadcom's Wi-Fi driver source for the image." >&2; exit 1; }
 fi
 # T2 Macs: t2bce, the driver stack for everything behind the T2 chip
 # (keyboard, trackpad, camera, audio). Built with DKMS for Debian's own
@@ -437,8 +476,11 @@ exit 0
 EOF
 chmod 0755 "$TARGET/etc/initramfs-tools/scripts/local-top/muxtra-grow-home"
 
-# The account.
+# The account. A ready-made image has none: its first start makes it.
+if [ -n "$USER_NAME" ]; then
 in_target useradd --create-home --shell /bin/bash --groups sudo "$USER_NAME"
+install -d "$TARGET/etc/muxtra"
+echo "$USER_NAME" > "$TARGET/etc/muxtra/user"
 if [ -n "$PASSWORD_HASH" ]; then
   in_target usermod --password "$PASSWORD_HASH" "$USER_NAME"
 else
@@ -455,14 +497,17 @@ if [ "$SUDO_PASSWORD" = 0 ]; then
   echo "$USER_NAME ALL=(ALL) NOPASSWD:ALL" > "$TARGET/etc/sudoers.d/muxtra"
   chmod 0440 "$TARGET/etc/sudoers.d/muxtra"
 fi
+fi
 
 # SSH: keys only, and every Mac gets its own host keys on first boot.
 if [ "$WITH_SSH" = 1 ]; then
-  home="$TARGET/home/$USER_NAME"
-  install -d -m 0700 "$home/.ssh"
-  printf '%s\n' "${SSH_KEYS[@]}" > "$home/.ssh/authorized_keys"
-  chmod 0600 "$home/.ssh/authorized_keys"
-  in_target chown -R "$USER_NAME:$USER_NAME" "/home/$USER_NAME/.ssh"
+  if [ -n "$USER_NAME" ]; then
+    home="$TARGET/home/$USER_NAME"
+    install -d -m 0700 "$home/.ssh"
+    printf '%s\n' "${SSH_KEYS[@]}" > "$home/.ssh/authorized_keys"
+    chmod 0600 "$home/.ssh/authorized_keys"
+    in_target chown -R "$USER_NAME:$USER_NAME" "/home/$USER_NAME/.ssh"
+  fi
   cat > "$TARGET/etc/ssh/sshd_config.d/muxtra.conf" <<'EOF'
 PasswordAuthentication no
 KbdInteractiveAuthentication no
@@ -475,8 +520,10 @@ EOF
     # Muxtra's, next to the user's own ~/.ssh/authorized_keys. muxtra-slot
     # makes these files unchangeable at every start (see muxtra-slot).
     install -d -m 0755 "$TARGET/etc/muxtra/ssh/authorized_keys"
-    printf '%s\n' "${SSH_KEYS[@]}" > "$TARGET/etc/muxtra/ssh/authorized_keys/$USER_NAME"
-    chmod 0644 "$TARGET/etc/muxtra/ssh/authorized_keys/$USER_NAME"
+    if [ -n "$USER_NAME" ]; then
+      printf '%s\n' "${SSH_KEYS[@]}" > "$TARGET/etc/muxtra/ssh/authorized_keys/$USER_NAME"
+      chmod 0644 "$TARGET/etc/muxtra/ssh/authorized_keys/$USER_NAME"
+    fi
     cat > "$TARGET/etc/muxtra/ssh/sshd_config" <<'EOF'
 # Muxtra: the SSH server's settings. They are locked in muxtra.toml
 # (boot.locked has "ssh"), so the SSH server reads only this file, not
@@ -585,6 +632,24 @@ install_codex() {
     || agent_failed "Installing Codex failed. Check this Mac's internet connection and build again."
 }
 
+# A ready-made image: Codex (Apache-2.0) is installed for a staging home
+# by its own installer, and the first start moves it into the user's home.
+# Claude Code may not be shared, so the first start downloads it.
+stage_codex() {
+  local stage=/usr/lib/muxtra/agents/codex
+  install -d "$TARGET$stage"
+  in_target env HOME="$stage" CODEX_NON_INTERACTIVE=1 PATH="$stage/.local/bin:/usr/local/bin:/usr/bin:/bin" \
+    sh -c "curl -fsSL https://chatgpt.com/codex/install.sh | sh" > /tmp/agent-install.log 2>&1 \
+    || agent_failed "Installing Codex failed. Check this Mac's internet connection and build again."
+  # Its link points at an absolute path inside the image.
+  in_target test -x "$stage/.local/bin/codex" || agent_failed "Codex was not installed."
+  # The first start copies it as the user.
+  chmod -R a+rX "$TARGET$stage"
+}
+if [ -n "$FAMILY" ]; then
+  AGENTS=()
+  stage_codex
+fi
 for agent in "${AGENTS[@]}"; do
   case "$agent" in
     claude-code) install_claude_code; cmd=claude ;;
@@ -774,6 +839,9 @@ After=local-fs.target
 
 [Service]
 Type=oneshot
+# A ready-made image whose first start did not set it up has no way in:
+# the Mac keeps starting what it started before.
+ExecCondition=/usr/lib/muxtra/setup ready
 ExecStart=/usr/sbin/muxtra-slot startup-disk muxtra
 ExecStartPost=/usr/sbin/muxtra-slot esp-write /bin/rm -f /boot/efi/muxtra/make-startup-disk
 
@@ -822,7 +890,9 @@ if [ ! -e "$FLAG" ]; then
   exit 0
 fi
 
-# Step 1. Only from the very drive the list was written for.
+# Step 1. Only from the very drive the list was written for, and only once
+# a ready-made image has been set up (otherwise nobody could get in).
+/usr/lib/muxtra/setup ready >/dev/null 2>&1 || stop "The first start has not set Muxtra up yet."
 [ -r /run/muxtra/boot-disk ] || stop "Muxtra does not know which drive it started from."
 . /run/muxtra/boot-disk
 [ -n "${DISK:-}" ] || stop "Muxtra does not know which drive it started from."
@@ -897,6 +967,8 @@ After=local-fs.target muxtra-startup-disk.service
 
 [Service]
 Type=oneshot
+# Never erase macOS for a ready-made image that is not set up.
+ExecCondition=/usr/lib/muxtra/setup ready
 ExecStart=/usr/sbin/muxtra-slot esp-write /usr/lib/muxtra/take-whole-drive
 StandardOutput=journal+console
 
@@ -1020,6 +1092,61 @@ ExecStart=/usr/sbin/muxtra-slot boot-locks
 WantedBy=multi-user.target
 EOF
 in_target systemctl enable muxtra-locks.service >/dev/null
+
+# The first start of a ready-made image (see muxtra-setup). Every image
+# has the script, so `muxtra check` can ask it; only ready-made images
+# (/etc/muxtra/family) have anything for it to do.
+install -m 0755 "$here/muxtra-setup" "$TARGET/usr/lib/muxtra/setup"
+cat > "$TARGET/etc/systemd/system/muxtra-setup.service" <<'EOF'
+[Unit]
+Description=Set up this ready-made Muxtra image from its settings
+ConditionPathExists=/etc/muxtra/family
+ConditionPathExists=!/var/lib/muxtra/setup/early-done
+After=local-fs.target
+Before=ssh.service getty@tty1.service systemd-user-sessions.service iwd.service avahi-daemon.service
+Before=tailscaled.service bluetooth.service muxtra-locks.service muxtra-health.service
+Before=muxtra-startup-disk.service muxtra-whole-drive.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/muxtra-slot esp-write /usr/lib/muxtra/setup early
+StandardOutput=journal+console
+
+[Install]
+WantedBy=multi-user.target
+EOF
+cat > "$TARGET/etc/systemd/system/muxtra-setup-late.service" <<'EOF'
+[Unit]
+Description=Finish setting up this ready-made Muxtra image (drivers, agents)
+ConditionPathExists=/etc/muxtra/family
+ConditionPathExists=/var/lib/muxtra/setup/early-done
+ConditionPathExists=!/var/lib/muxtra/setup/done
+After=muxtra-setup.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+Nice=10
+ExecStart=/usr/lib/muxtra/setup late
+EOF
+cat > "$TARGET/etc/systemd/system/muxtra-setup-late.timer" <<'EOF'
+[Unit]
+Description=Finish setting up this ready-made Muxtra image, until it is done
+
+[Timer]
+OnBootSec=20s
+OnUnitInactiveSec=3min
+
+[Install]
+WantedBy=timers.target
+EOF
+if [ -n "$FAMILY" ]; then
+  printf '%s %s\n' "$FAMILY" "$IMAGE_VERSION" > "$TARGET/etc/muxtra/family"
+  in_target systemctl enable muxtra-setup.service muxtra-setup-late.timer >/dev/null
+  # Bluetooth is in the image but off, unless the settings turn it on.
+  in_target systemctl disable bluetooth.service >/dev/null 2>&1 || true
+fi
 
 # A note for the coding agents on the Mac, in the user's home: what this
 # system is, and what not to fight with.

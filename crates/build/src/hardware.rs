@@ -55,7 +55,7 @@ pub const T2BCE_SHA256: &str = "ff76afc42deca06a899675e5747bd0d27c325d98ce001f0e
 const NO_LPSS: &[&str] = &["intel_lpss_pci", "intel_lpss_acpi"];
 
 /// SPI keyboard and trackpad on 2015-2017 MacBooks and MacBook Pros.
-const SPI_INPUT: &[&str] = &["intel_lpss_pci", "spi_pxa2xx_platform", "applespi"];
+pub const SPI_INPUT: &[&str] = &["intel_lpss_pci", "spi_pxa2xx_platform", "applespi"];
 
 const KNOWN: &[Mac] = &[
     Mac {

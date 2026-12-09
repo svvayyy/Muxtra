@@ -1,0 +1,683 @@
+#!/bin/bash
+# muxtra-setup: the first start of a ready-made Muxtra image.
+#
+# Ready-made images have no user, keys, name or Wi-Fi in them. The installer
+# writes those to the boot partition (muxtra/setup/settings), or an update
+# into a ready-made image writes them into the new system slot
+# (/etc/muxtra/setup/settings). The first start applies them:
+#
+#   muxtra-setup early   before SSH and the login prompt: name, user, keys,
+#                        password, Wi-Fi, locks, Apple's Wi-Fi firmware
+#                        (copied from this Mac's macOS by the installer),
+#                        and Broadcom's wl driver, built on this Mac when it
+#                        needs it (its only way onto the network)
+#   muxtra-setup late    after that, in the background, until it is done:
+#                        the coding agents, extra packages
+#   muxtra-setup ready   succeeds once this system can be used: built from
+#                        muxtra.toml, or a ready-made image that is set up
+#   muxtra-setup status [--facts]
+#
+# The settings file is copied to /var/lib/muxtra/setup (root only), and the
+# copy on the boot partition is overwritten and deleted right away. Once
+# the early part is done, the password hash and Wi-Fi keys are dropped from
+# that copy too. Every step can run again: a start that stops halfway
+# picks up where it stopped.
+#
+# The settings file is one `key value` per line, ending with `end` (see
+# crates/build/src/setup.rs, which writes it).
+
+set -euo pipefail
+shopt -s nullglob
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export DEBIAN_FRONTEND=noninteractive LC_ALL=C.UTF-8
+
+HEADER="muxtra-setup 1"
+# A fresh image holds a placeholder there instead, starting with
+# "muxtra-setup-placeholder 1": that means no settings yet.
+ESP=/boot/efi
+ESP_DIR=$ESP/muxtra/setup
+ROOT_FILE=/etc/muxtra/setup/settings
+FAMILY_FILE=/etc/muxtra/family
+STATE=/var/lib/muxtra/setup
+WORK=$STATE/settings
+STEPS=$STATE/steps
+STAGED=/usr/lib/muxtra/agents
+WL_DEBS=/var/cache/muxtra/wl
+
+say() { echo "muxtra-setup: $*"; }
+die() { echo "muxtra-setup: $*" >&2; exit 1; }
+
+# --- Steps -------------------------------------------------------------------
+# $STEPS has one line per step: "<step> <done|failed> <words>".
+
+note() {
+  local step="$1" state="$2" words="${3:-}"
+  install -d -m 0700 "$STATE"
+  { grep -v "^$step " "$STEPS" 2>/dev/null || true; echo "$step $state $words"; } >"$STEPS.new"
+  mv -f "$STEPS.new" "$STEPS"
+}
+done_step() { grep -q "^$1 done" "$STEPS" 2>/dev/null; }
+# run_step NAME WORDS FUNCTION: runs it unless it is done; a failure is
+# written down with WORDS and stops this part (the next run tries again).
+run_step() {
+  local step="$1" words="$2" fn="$3" rc
+  done_step "$step" && return 0
+  # In a subshell with errexit, so any failing command fails the step (an
+  # `if` around it would turn errexit off).
+  set +e
+  ( set -e; "$fn" )
+  rc=$?
+  set -e
+  if [ "$rc" = 0 ]; then
+    note "$step" done
+  else
+    note "$step" failed "$words"
+    die "$words"
+  fi
+}
+
+# Overwrites a file with zeros, then deletes it. Says so when the
+# overwrite did not work (the file is deleted anyway: better than leaving
+# it whole).
+# Fails if the file is still there afterwards.
+wipe() {
+  local f="$1" size ok=0
+  [ -e "$f" ] || [ -L "$f" ] || return 0
+  if [ -f "$f" ] && [ ! -L "$f" ]; then
+    size="$(stat -c %s "$f")"
+    if head -c "$size" /dev/zero | dd of="$f" conv=notrunc,fsync status=none 2>/dev/null \
+      && cmp -s -n "$size" "$f" /dev/zero; then
+      ok=1
+    fi
+  fi
+  [ "$ok" = 1 ] || echo "muxtra-setup: could not overwrite $f before deleting it." >&2
+  rm -f "$f" || return 1
+  sync -f "$(dirname "$f")" 2>/dev/null || true
+  [ ! -e "$f" ]
+}
+
+# --- Settings ----------------------------------------------------------------
+
+NAME="" USER_NAME="" PASSWORD_HASH="" SUDO_PASSWORD=no TAILSCALE_SERVER="" KERNEL_ARGS=""
+LOCKED="" SSH=no ETHERNET=no THUNDERBOLT=no WIFI_ON=no BLUETOOTH=no WIFI_POWER_SAVE=no WL=no
+KEYS=() LOGIN_KEYS=() WIFI=() AGENTS=() TOOLS=() START=()
+
+valid_or_die() { [[ "$2" =~ $3 ]] || die "The settings file has a bad $1 line, so nothing was set up from it."; }
+yes_no() { valid_or_die "$1" "$2" '^(yes|no)$'; }
+
+read_settings() {
+  local line key value ended=0 first=1
+  while IFS= read -r line || [ -n "$line" ]; do
+    if [ "$first" = 1 ]; then
+      [ "$line" = "$HEADER" ] || die "The settings file is not one this Muxtra can read."
+      first=0
+      continue
+    fi
+    [ "$line" = end ] && { ended=1; break; }
+    key="${line%% *}"
+    if [ "$key" = "$line" ]; then value=""; else value="${line#* }"; fi
+    case "$key" in
+    name)
+      valid_or_die name "$value" '^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$'; NAME="$value" ;;
+    user)
+      valid_or_die user "$value" '^[a-z_][a-z0-9_-]{0,31}$'
+      [ "$value" != root ] || die "The settings file asks for the user root."
+      USER_NAME="$value" ;;
+    password)
+      # A hash, or "!" for a password that stays locked.
+      valid_or_die password "$value" '^(\$[A-Za-z0-9./$=,]+|!)$'; PASSWORD_HASH="$value" ;;
+    sudo-password)
+      yes_no sudo-password "$value"; SUDO_PASSWORD="$value" ;;
+    key)
+      valid_or_die key "$value" '^(ssh-|ecdsa-|sk-)[[:print:]]+$'; KEYS+=("$value") ;;
+    login-key)
+      valid_or_die login-key "$value" '^(ssh-|ecdsa-|sk-)[[:print:]]+$'; LOGIN_KEYS+=("$value") ;;
+    wifi)
+      valid_or_die wifi "$value" '^[A-Za-z0-9+/=]+ [A-Za-z0-9+/=]+$'; WIFI+=("$value") ;;
+    agent)
+      valid_or_die agent "$value" '^(claude-code|codex)$'; AGENTS+=("$value") ;;
+    tool)
+      valid_or_die tool "$value" '^[a-z0-9][a-z0-9+.-]+$'; TOOLS+=("$value") ;;
+    start)
+      valid_or_die start "$value" '^[A-Za-z0-9@._][A-Za-z0-9@._-]{0,63}$'; START+=("$value") ;;
+    tailscale-server)
+      valid_or_die tailscale-server "$value" '^https?://[A-Za-z0-9:/._-]{1,190}$'; TAILSCALE_SERVER="$value" ;;
+    kernel-args)
+      local a
+      for a in $value; do
+        valid_or_die kernel-args "$a" '^[A-Za-z0-9_.,=:+-]{1,128}$'
+        case "$a" in video=*|root=*|init=*) die "The settings file has a kernel option Muxtra does not pass on ($a)." ;; esac
+      done
+      KERNEL_ARGS="$value" ;;
+    locked)
+      valid_or_die locked "$value" '^((bootloader|kernel|ssh)(,(bootloader|kernel|ssh))*)?$'; LOCKED="$value" ;;
+    ssh) yes_no ssh "$value"; SSH="$value" ;;
+    ethernet) yes_no ethernet "$value"; ETHERNET="$value" ;;
+    thunderbolt) yes_no thunderbolt "$value"; THUNDERBOLT="$value" ;;
+    wifi-on) yes_no wifi-on "$value"; WIFI_ON="$value" ;;
+    bluetooth) yes_no bluetooth "$value"; BLUETOOTH="$value" ;;
+    wifi-power-save) yes_no wifi-power-save "$value"; WIFI_POWER_SAVE="$value" ;;
+    wl) yes_no wl "$value"; WL="$value" ;;
+    *) ;;
+    esac
+  done <"$1"
+  [ "$ended" = 1 ] || die "The settings file is cut off, so nothing was set up from it."
+  [ -n "$NAME" ] && [ -n "$USER_NAME" ] || die "The settings file has no name or user."
+  if [ "$SSH" = yes ] && [ ${#KEYS[@]} -eq 0 ]; then die "SSH is on but the settings file has no keys."; fi
+}
+
+# Where the settings are, if anywhere: "file" or nothing.
+find_settings() {
+  if [ -s "$WORK" ]; then echo "$WORK"; return; fi
+  if [ -s "$ROOT_FILE" ]; then echo "$ROOT_FILE"; return; fi
+  if [ -s "$ESP_DIR/settings" ] && [ "$(head -n 1 "$ESP_DIR/settings")" = "$HEADER" ]; then
+    echo "$ESP_DIR/settings"
+  fi
+}
+
+# Takes the settings off the boot partition (or out of the update) into a
+# copy only root can read, and wipes where they came from. Each step is
+# checked: nothing is wiped before the copy is complete and on disk. A
+# start that stopped halfway finishes the wiping. Returns 1 when there are
+# no settings anywhere, 2 when they could not be taken.
+take_settings() {
+  local src
+  src="$(find_settings)"
+  [ -n "$src" ] || return 1
+  install -d -m 0700 "$STATE" || return 2
+  if [ "$src" != "$WORK" ]; then
+    ( umask 077; sed -n "1,/^end\$/p" "$src" >"$WORK.new" ) || return 2
+    [ "$(head -n 1 "$WORK.new")" = "$HEADER" ] && [ "$(tail -n 1 "$WORK.new")" = end ] || return 2
+    sync -f "$WORK.new" || return 2
+    mv -f "$WORK.new" "$WORK" || return 2
+    sync -f "$STATE" || return 2
+  fi
+  if [ -s "$ESP_DIR/firmware.tar" ] && [ ! -s "$STATE/firmware.tar" ] && [ ! -e "$STATE/firmware-done" ]; then
+    ( umask 077; cp "$ESP_DIR/firmware.tar" "$STATE/firmware.tar.new" ) || return 2
+    sync -f "$STATE/firmware.tar.new" || return 2
+    mv -f "$STATE/firmware.tar.new" "$STATE/firmware.tar" || return 2
+    sync -f "$STATE" || return 2
+  fi
+  # Which copies to wipe is written down first, so a start that stops in
+  # the middle of wiping (a half-zeroed file no longer looks like
+  # settings) finishes the job.
+  if [ ! -e "$STATE/wipe" ]; then
+    local list=("$ROOT_FILE" "$ESP_DIR/firmware.tar")
+    [ "$(head -n 1 "$ESP_DIR/settings" 2>/dev/null)" = "$HEADER" ] && list+=("$ESP_DIR/settings")
+    ( umask 077; printf '%s\n' "${list[@]}" >"$STATE/wipe.new" ) || return 2
+    sync -f "$STATE/wipe.new" && mv -f "$STATE/wipe.new" "$STATE/wipe" || return 2
+  fi
+  wipe_listed || return 2
+  return 0
+}
+
+# Wipes every copy listed in $STATE/wipe; the list goes once all are gone.
+wipe_listed() {
+  local f failed=0
+  [ -e "$STATE/wipe" ] || return 0
+  while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    wipe "$f" || failed=1
+  done <"$STATE/wipe"
+  [ "$failed" = 0 ] || return 1
+  rmdir "$ESP_DIR" 2>/dev/null || true
+  rmdir "$(dirname "$ROOT_FILE")" 2>/dev/null || true
+  rm -f "$STATE/wipe"
+}
+
+# Drops the password hash and Wi-Fi keys from the copy once they are set.
+drop_secrets() {
+  [ -f "$WORK" ] || return 0
+  ( umask 077; grep -v -E '^(password|wifi) ' "$WORK" >"$WORK.new" || true )
+  mv -f "$WORK.new" "$WORK"
+}
+
+# --- Early steps ---------------------------------------------------------------
+
+step_name() {
+  echo "$NAME" >/etc/hostname
+  cat >/etc/hosts <<EOF
+127.0.0.1 localhost
+127.0.1.1 $NAME
+::1 localhost ip6-localhost ip6-loopback
+EOF
+  hostname "$NAME"
+}
+
+step_user() {
+  if ! id "$USER_NAME" >/dev/null 2>&1; then
+    local uid_args=()
+    # A home kept from before (an update into a ready-made image): the
+    # same user number, so its files stay theirs.
+    if [ -d "/home/$USER_NAME" ]; then
+      local uid
+      uid="$(stat -c %u "/home/$USER_NAME")"
+      if [ "$uid" -ge 1000 ] && ! getent passwd "$uid" >/dev/null; then uid_args=(--uid "$uid"); fi
+    fi
+    useradd --create-home --shell /bin/bash --groups sudo "${uid_args[@]}" "$USER_NAME"
+  fi
+  rm -f /etc/systemd/system/getty@tty1.service.d/muxtra-autologin.conf
+  if [ "$PASSWORD_HASH" = "!" ]; then
+    # The password was locked on the system this came from: it stays
+    # locked, and the screen does not sign in by itself.
+    usermod --lock "$USER_NAME"
+  elif [ -n "$PASSWORD_HASH" ]; then
+    usermod --password "$PASSWORD_HASH" "$USER_NAME"
+  else
+    passwd --delete "$USER_NAME" >/dev/null
+    # No password: sign in on the Mac's own screen automatically.
+    install -d /etc/systemd/system/getty@tty1.service.d
+    cat >/etc/systemd/system/getty@tty1.service.d/muxtra-autologin.conf <<EOF
+[Service]
+ExecStart=
+ExecStart=-/sbin/agetty --autologin $USER_NAME --noclear %I \$TERM
+EOF
+  fi
+  if [ "$SUDO_PASSWORD" = no ]; then
+    echo "$USER_NAME ALL=(ALL) NOPASSWD:ALL" >/etc/sudoers.d/muxtra
+    chmod 0440 /etc/sudoers.d/muxtra
+  else
+    rm -f /etc/sudoers.d/muxtra
+  fi
+  echo "$USER_NAME" >/etc/muxtra/user
+}
+
+# Runs a command as the user, in their home. Everything written into the
+# home folder goes through this: the home can be older than this system
+# (an update), and root must not follow links someone left there.
+as_user() { runuser -u "$USER_NAME" -- env HOME="/home/$USER_NAME" "$@"; }
+
+step_keys() {
+  local key
+  # Unlocks and updates are approved with a signature from one of the keys
+  # from muxtra.toml. Keys that may only sign in are not approvers.
+  for key in "${KEYS[@]}"; do
+    printf 'muxtra namespaces="muxtra" %s\n' "$key"
+  done >/etc/muxtra/approvers
+  chmod 0644 /etc/muxtra/approvers
+  [ "$SSH" = yes ] || return 0
+  printf '%s\n' "${KEYS[@]}" "${LOGIN_KEYS[@]}" | as_user sh -c '
+    set -e
+    umask 077
+    mkdir -p "$HOME/.ssh"
+    touch "$HOME/.ssh/authorized_keys"
+    while IFS= read -r key; do
+      [ -n "$key" ] || continue
+      grep -qxF "$key" "$HOME/.ssh/authorized_keys" || printf "%s\n" "$key" >>"$HOME/.ssh/authorized_keys"
+    done
+    chmod 0700 "$HOME/.ssh"
+    chmod 0600 "$HOME/.ssh/authorized_keys"'
+  if [ -d /etc/muxtra/ssh/authorized_keys ]; then
+    printf '%s\n' "${KEYS[@]}" >"/etc/muxtra/ssh/authorized_keys/$USER_NAME"
+    chmod 0644 "/etc/muxtra/ssh/authorized_keys/$USER_NAME"
+  fi
+}
+
+step_locks() {
+  tr ',' '\n' <<<"$LOCKED" | grep . >/etc/muxtra/locked || true
+  chmod 0644 /etc/muxtra/locked
+  local esp=0 ssh=0 kernel=0 l
+  for l in ${LOCKED//,/ }; do
+    case "$l" in
+      kernel) esp=1; kernel=1 ;;
+      bootloader) esp=1 ;;
+      ssh) ssh=1 ;;
+    esac
+  done
+  if [ "$esp" = 0 ]; then
+    # Nothing on the boot partition is locked: it mounts writable.
+    sed -i 's|^\(/dev/muxtra/muxtra-efi .*\)umask=0077,ro |\1umask=0077 |' /etc/fstab
+  fi
+  if [ "$kernel" = 0 ]; then
+    local pkgs
+    pkgs="$(dpkg-query -W -f '${Package} ${Status}\n' 'linux-image-*' 2>/dev/null | awk '$4 == "installed" {print $1}')"
+    # shellcheck disable=SC2086
+    [ -z "$pkgs" ] || apt-mark unhold $pkgs >/dev/null
+  fi
+  if [ "$ssh" = 0 ] || [ "$SSH" = no ]; then
+    # The SSH settings are not locked: the SSH server reads Debian's usual
+    # settings (with Muxtra's keys-only rules in sshd_config.d).
+    rm -f /etc/systemd/system/ssh.service.d/muxtra-locks.conf
+    rmdir /etc/systemd/system/ssh.service.d 2>/dev/null || true
+    sed -i '/^# The SSH settings are locked/,/^# \/etc\/muxtra\/ssh\/sshd_config instead/d' \
+      /etc/ssh/sshd_config.d/muxtra.conf 2>/dev/null || true
+  fi
+}
+
+step_wifi() {
+  local entry file contents
+  install -d -m 0700 /var/lib/iwd
+  for entry in "${WIFI[@]}"; do
+    file="$(base64 -d <<<"${entry%% *}")" || return 1
+    contents="$(base64 -d <<<"${entry#* }")" || return 1
+    case "$file" in
+      .*|*/*) return 1 ;;
+      *.psk|*.open) ;;
+      *) return 1 ;;
+    esac
+    ( umask 077; printf '%s' "$contents" >"/var/lib/iwd/$file" )
+  done
+  local power=off
+  [ "$WIFI_POWER_SAVE" = yes ] && power=on
+  cat >/etc/udev/rules.d/70-muxtra-wifi-power.rules <<EOF
+# Muxtra: Wi-Fi power saving $power (hardware.wifi_power_save in muxtra.toml).
+ACTION=="add", SUBSYSTEM=="net", KERNEL=="wl*", RUN+="/usr/sbin/iw dev %k set power_save $power"
+EOF
+  if [ "$WIFI_ON" = yes ]; then
+    systemctl enable iwd >/dev/null 2>&1
+  else
+    systemctl disable iwd >/dev/null 2>&1 || true
+    rm -f /etc/systemd/network/25-wireless.network
+  fi
+}
+
+step_network() {
+  if [ "$ETHERNET" = no ]; then rm -f /etc/systemd/network/20-ethernet.network; fi
+  if [ "$THUNDERBOLT" = no ]; then rm -f /etc/systemd/network/30-thunderbolt.network; fi
+  if [ -n "$TAILSCALE_SERVER" ]; then
+    printf '%s\n' "$TAILSCALE_SERVER" >/etc/muxtra/tailscale-server
+  else
+    rm -f /etc/muxtra/tailscale-server
+  fi
+  return 0
+}
+
+step_services() {
+  local unit
+  # What the image starts that the settings leave out is turned off.
+  for unit in tailscaled mosh; do
+    case " ${START[*]} " in *" $unit "*) ;; *) systemctl disable "$unit" >/dev/null 2>&1 || true ;; esac
+  done
+  if [ "$SSH" = no ]; then
+    # Written down, so health checks and updates know it is on purpose.
+    : >/etc/muxtra/ssh-off
+    systemctl disable ssh.service >/dev/null 2>&1 || true
+  else
+    rm -f /etc/muxtra/ssh-off
+  fi
+  : >"$STATE/later-units"
+  for unit in "${START[@]}"; do
+    if ! systemctl cat "$unit" >/dev/null 2>&1 && [ ${#TOOLS[@]} -gt 0 ]; then
+      # Probably from a package the late part installs: enabled after it.
+      echo "$unit" >>"$STATE/later-units"
+      continue
+    fi
+    systemctl enable "$unit" >/dev/null 2>&1 || { echo "There is no service called $unit." >&2; return 1; }
+  done
+  if [ "$BLUETOOTH" = yes ]; then
+    systemctl enable bluetooth.service >/dev/null 2>&1
+  else
+    systemctl disable bluetooth.service >/dev/null 2>&1 || true
+  fi
+  return 0
+}
+
+# This model's kernel options, which the installer also added to the boot
+# entry. Here they go where the next kernel's entry is made from.
+step_kernel_args() {
+  local cmdline a
+  cmdline="$(cat /etc/kernel/cmdline)"
+  for a in $KERNEL_ARGS; do
+    case " $cmdline " in *" $a "*) ;; *) cmdline="$cmdline $a" ;; esac
+  done
+  echo "$cmdline" >/etc/kernel/cmdline
+}
+
+# Apple's Wi-Fi firmware (T2 Macs), copied from this Mac's macOS during the
+# install. Never part of the image.
+step_firmware() {
+  [ -s "$STATE/firmware.tar" ] || return 0
+  install -d /lib/firmware/brcm
+  tar -xf "$STATE/firmware.tar" -C /lib/firmware/brcm || return 1
+  rm -f "$STATE/firmware.tar"
+  touch "$STATE/firmware-done"
+  # The driver looked for it before it was there.
+  if lsmod | grep -q '^brcmfmac '; then
+    modprobe -r brcmfmac_wcc brcmfmac 2>/dev/null || true
+  fi
+  modprobe brcmfmac 2>/dev/null || true
+}
+
+step_note() {
+  as_user sh -c '[ -e "$HOME/AGENTS.md" ] || [ -L "$HOME/AGENTS.md" ] || cat >"$HOME/AGENTS.md"' </usr/share/muxtra/AGENTS.md
+}
+
+early() {
+  [ "$(id -u)" = 0 ] || die "muxtra-setup early needs root."
+  [ -e "$FAMILY_FILE" ] || exit 0
+  [ -e "$STATE/early-done" ] && exit 0
+  local taken=0
+  take_settings || taken=$?
+  if [ "$taken" = 1 ]; then
+    note settings waiting "No settings yet: put Muxtra on this Mac with \`muxtra poof\`, which writes them."
+    say "No settings for this ready-made image, so nothing was set up."
+    exit 0
+  elif [ "$taken" != 0 ]; then
+    note settings failed "Could not take the settings off the boot partition."
+    die "Could not take the settings off the boot partition."
+  fi
+  local err
+  if ! err="$( (read_settings "$WORK") 2>&1)"; then
+    note settings failed "${err#muxtra-setup: }"
+    die "${err#muxtra-setup: }"
+  fi
+  read_settings "$WORK"
+  note settings done
+  if [ "$SSH" = no ]; then
+    # SSH off on purpose: its start is already queued for this boot.
+    systemctl --no-block stop ssh.service >/dev/null 2>&1 || true
+  fi
+  run_step name "Could not set the machine name." step_name
+  run_step user "Could not make the user $USER_NAME." step_user
+  run_step keys "Could not put the SSH keys in place." step_keys
+  run_step locks "Could not set up the locks." step_locks
+  run_step wifi "Could not save the Wi-Fi networks." step_wifi
+  run_step network "Could not set up the network." step_network
+  run_step services "Could not turn on the services in the settings." step_services
+  run_step kernel-args "Could not save this Mac's kernel options." step_kernel_args
+  run_step firmware "Could not install Apple's Wi-Fi firmware from macOS." step_firmware
+  run_step note "Could not write the note for agents." step_note
+  run_step wl "Broadcom's Wi-Fi driver did not build (see /var/log/muxtra-wl.log)." step_wl
+  drop_secrets
+  wipe_listed || die "Could not wipe the settings from the boot partition."
+  touch "$STATE/early-done"
+  # Unit files changed (the login prompt, the SSH server): this start
+  # picks them up, and the services the settings ask for start now.
+  systemctl daemon-reload || true
+  local unit
+  for unit in "${START[@]}"; do systemctl --no-block start "$unit" || true; done
+  [ "$BLUETOOTH" = yes ] && systemctl --no-block start bluetooth.service || true
+  for unit in tailscaled mosh; do
+    case " ${START[*]} " in *" $unit "*) ;; *) systemctl --no-block stop "$unit" >/dev/null 2>&1 || true ;; esac
+  done
+  [ "$BLUETOOTH" = yes ] || systemctl --no-block stop bluetooth.service >/dev/null 2>&1 || true
+  [ "$SSH" = yes ] || systemctl --no-block stop ssh.service >/dev/null 2>&1 || true
+  [ "$WIFI_ON" = yes ] || systemctl --no-block stop iwd >/dev/null 2>&1 || true
+  say "Set up $NAME for $USER_NAME."
+}
+
+# --- Late steps ----------------------------------------------------------------
+
+# Broadcom's wl Wi-Fi driver: its license does not allow sharing it built,
+# so the image carries Debian's source package and it is built here.
+step_wl() {
+  [ "$WL" = yes ] || return 0
+  if ! find /lib/modules/"$(uname -r)" -name 'wl.ko*' | grep -q .; then
+    local debs=("$WL_DEBS"/*.deb)
+    [ ${#debs[@]} -gt 0 ] || { echo "The image has no Broadcom driver source." >&2; return 1; }
+    dpkg -i "${debs[@]}" >/var/log/muxtra-wl.log 2>&1 || dpkg --configure -a >>/var/log/muxtra-wl.log 2>&1 || true
+    find /lib/modules/"$(uname -r)" -name 'wl.ko*' | grep -q . \
+      || { echo "Broadcom's Wi-Fi driver did not build (see /var/log/muxtra-wl.log)." >&2; return 1; }
+  fi
+  modprobe -r b43 bcma ssb brcmsmac 2>/dev/null || true
+  modprobe wl
+}
+
+# Codex ships in the image (Apache-2.0), installed for a staging home by
+# its own installer; it moves into the user's home here.
+step_codex() {
+  case " ${AGENTS[*]} " in *" codex "*) ;; *) return 0 ;; esac
+  local home="/home/$USER_NAME" stage="$STAGED/codex"
+  if [ ! -x "$home/.local/bin/codex" ]; then
+    [ -x "$stage/.local/bin/codex" ] || { echo "The image has no Codex." >&2; return 1; }
+    # Copied by the user, from the image (readable by everyone); links
+    # that point into the staging home then point into the user's.
+    as_user sh -c '
+      set -e
+      stage="$1"
+      mkdir -p "$HOME/.local/bin" "$HOME/.codex"
+      cp -R -P "$stage/.local/bin/." "$HOME/.local/bin/"
+      if [ -d "$stage/.codex/packages" ]; then cp -R -P "$stage/.codex/packages" "$HOME/.codex/"; fi
+      find "$HOME/.local/bin" "$HOME/.codex" -type l | while IFS= read -r l; do
+        t="$(readlink "$l")"
+        case "$t" in "$stage"/*) ln -sfn "$HOME/${t#"$stage"/}" "$l" ;; esac
+      done' sh "$stage"
+  fi
+  ln -sfnT "$home/.local/bin/codex" /usr/local/bin/codex
+  runuser -u "$USER_NAME" -- "$home/.local/bin/codex" --version >/dev/null
+}
+
+# Claude Code is not shared in the image: it is downloaded here, checked
+# against its published checksum, and put where its native install puts it.
+step_claude() {
+  case " ${AGENTS[*]} " in *" claude-code "*) ;; *) return 0 ;; esac
+  local home="/home/$USER_NAME" base=https://downloads.claude.ai/claude-code-releases version sum tmp
+  if [ ! -x "$home/.local/bin/claude" ]; then
+    version="$(curl -fsSL --max-time 30 "$base/latest")" || { echo "Could not reach Claude Code's download server." >&2; return 1; }
+    [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+[A-Za-z0-9.+-]*$ ]] || { echo "Claude Code's download server did not answer with a version." >&2; return 1; }
+    sum="$(curl -fsSL --max-time 30 "$base/$version/manifest.json" | tr -d '\n\r\t ' \
+      | grep -o '"linux-x64":{[^{}]*"checksum":"[a-f0-9]\{64\}"' | grep -o '[a-f0-9]\{64\}')" \
+      || { echo "Could not read the checksum for Claude Code $version." >&2; return 1; }
+    # Downloaded and checked where only root writes, then put in place by
+    # the user.
+    tmp="$STATE/claude.download"
+    rm -f "$tmp"
+    curl -fsSL --max-time 900 "$base/$version/linux-x64/claude" -o "$tmp" || { rm -f "$tmp"; echo "Downloading Claude Code $version failed." >&2; return 1; }
+    echo "$sum  $tmp" | sha256sum --check --quiet --status \
+      || { rm -f "$tmp"; echo "Claude Code $version did not match its published checksum, so it was not installed." >&2; return 1; }
+    as_user sh -c '
+      set -e
+      umask 022
+      dest="$HOME/.local/share/claude/versions/$1"
+      mkdir -p "$HOME/.local/share/claude/versions" "$HOME/.local/bin"
+      cat >"$dest.part"
+      chmod 0755 "$dest.part"
+      mv -f "$dest.part" "$dest"
+      ln -sfn "$dest" "$HOME/.local/bin/claude"
+      if [ ! -e "$HOME/.claude.json" ]; then
+        umask 077
+        printf "{\n  \"installMethod\": \"native\"\n}\n" >"$HOME/.claude.json"
+      fi' sh "$version" <"$tmp" || { rm -f "$tmp"; return 1; }
+    rm -f "$tmp"
+  fi
+  ln -sfnT "$home/.local/bin/claude" /usr/local/bin/claude
+}
+
+# Services from packages the late part installed.
+step_later_units() {
+  local unit
+  [ -s "$STATE/later-units" ] || return 0
+  while IFS= read -r unit; do
+    [ -n "$unit" ] || continue
+    systemctl enable --now "$unit" >/dev/null 2>&1 || { echo "There is no service called $unit." >&2; return 1; }
+  done <"$STATE/later-units"
+}
+
+step_tools() {
+  local t missing=()
+  for t in "${TOOLS[@]}"; do
+    dpkg-query -W -f '${Status}' "$t" 2>/dev/null | grep -q 'install ok installed' || missing+=("$t")
+  done
+  [ ${#missing[@]} -gt 0 ] || return 0
+  apt-get -o Dpkg::Use-Pty=0 update -qq >/dev/null 2>&1 || { echo "Could not reach Debian's servers for ${missing[*]}." >&2; return 1; }
+  apt-get -o Dpkg::Use-Pty=0 -o APT::Install-Recommends=0 install -y -qq "${missing[@]}" >/dev/null 2>&1 \
+    || { echo "Could not install ${missing[*]}." >&2; return 1; }
+}
+
+late() {
+  [ "$(id -u)" = 0 ] || die "muxtra-setup late needs root."
+  [ -e "$FAMILY_FILE" ] || exit 0
+  [ -e "$STATE/done" ] && exit 0
+  [ -e "$STATE/early-done" ] || exit 0
+  read_settings "$WORK"
+  local why=""
+  # Each step runs with errexit on; a failure is noted and the others still
+  # run. The timer tries the failed ones again later.
+  run_step_late() {
+    local err rc
+    done_step "$1" && return 0
+    set +e
+    err="$( set -e; "$3" 2>&1 >/dev/null )"
+    rc=$?
+    set -e
+    if [ "$rc" = 0 ]; then
+      note "$1" done
+    else
+      note "$1" failed "$2${err:+ ($(tail -n 1 <<<"$err"))}"
+      why="$2"
+    fi
+  }
+  run_step_late codex "Codex could not be set up." step_codex
+  run_step_late claude "Claude Code could not be downloaded; it tries again in a few minutes." step_claude
+  run_step_late tools "Extra packages could not be installed; it tries again in a few minutes." step_tools
+  done_step tools && run_step_late services-later "A service in the settings could not be turned on." step_later_units
+  [ -z "$why" ] || die "$why"
+  mv -f "$WORK" "$STATE/applied"
+  touch "$STATE/done"
+  say "The first start is complete."
+}
+
+# --- Status --------------------------------------------------------------------
+
+# One word, then a sentence: none, waiting, working, failed or done.
+state() {
+  if [ ! -e "$FAMILY_FILE" ]; then echo "none"; return; fi
+  if [ -e "$STATE/done" ]; then echo "done The first start set up everything in the settings."; return; fi
+  local failed
+  failed="$(awk '$2 == "failed" { $1 = ""; $2 = ""; sub(/^ +/, ""); print }' "$STEPS" 2>/dev/null | paste -sd ' ' -)"
+  if [ -n "$failed" ]; then echo "failed $failed"; return; fi
+  if grep -q '^settings waiting' "$STEPS" 2>/dev/null; then
+    echo "waiting This ready-made image has no settings yet: \`muxtra poof\` writes them."
+    return
+  fi
+  local left=()
+  for s in codex claude tools; do done_step "$s" || left+=("$s"); done
+  if [ -e "$STATE/early-done" ]; then
+    echo "working Set up; still working on: ${left[*]}."
+  else
+    echo "working The first start has not finished yet."
+  fi
+}
+
+status() {
+  local s
+  s="$(state)"
+  if [ "${1:-}" = --facts ]; then
+    printf 'setup-state\t%s\n' "${s%% *}"
+    printf 'setup-detail\t%s\n' "$([ "${s#* }" != "$s" ] && echo "${s#* }")"
+    printf 'setup-family\t%s\n' "$(cut -d' ' -f1 "$FAMILY_FILE" 2>/dev/null)"
+    return 0
+  fi
+  case "${s%% *}" in
+    none) echo "This system was built for this Mac, so there is no first-start setup." ;;
+    *) echo "${s#* }" ;;
+  esac
+}
+
+# Whether this system can be used: built from muxtra.toml, or a
+# ready-made image whose first start set it up.
+ready() {
+  if [ -e "$FAMILY_FILE" ] && [ ! -e "$STATE/early-done" ]; then
+    echo "This ready-made image is not set up: $(state | cut -d' ' -f2-)" >&2
+    return 1
+  fi
+  return 0
+}
+
+case "${1:-}" in
+  ready) ready ;;
+  early) early ;;
+  late) late ;;
+  status) shift; status "$@" ;;
+  *) die "Usage: muxtra-setup early|late|ready|status [--facts]" ;;
+esac
