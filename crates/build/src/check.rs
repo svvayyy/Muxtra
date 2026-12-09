@@ -109,7 +109,16 @@ pub fn probe_script(manifest: &Manifest) -> String {
                # Some drivers (like Broadcom's wl) leave that table empty. Ask iwd.\n\
                [ -n \"$sig\" ] && [ \"$sig\" != 0 ] || sig=$(iwctl station \"$wl\" show 2>/dev/null | sed 's/\\x1b\\[[0-9;]*m//g' | sed -n 's/^ *RSSI  *\\(-[0-9]*\\) dBm.*/\\1/p')\n\
                fact wifi-signal \"$sig\"\n\
+               fact wifi-ps \"$(/usr/sbin/iw dev \"$wl\" get power_save 2>/dev/null | sed -n 's/^Power save: *//p')\"\n\
              fi\n",
+        );
+    }
+    if manifest.hardware.bluetooth {
+        s.push_str(
+            "command -v bluetoothctl >/dev/null && fact bt-installed yes\n\
+             fact bt-service \"$(systemctl is-active bluetooth 2>/dev/null)\"\n\
+             fact bt-adapters \"$(ls /sys/class/bluetooth 2>/dev/null | grep -c '^hci')\"\n\
+             timeout 5 bluetoothctl show 2>/dev/null | grep -q 'Powered: yes' && fact bt-powered yes\n",
         );
     }
     if manifest.modules.network.contains(&Network::Thunderbolt) {
@@ -607,6 +616,40 @@ pub fn report(
                 "not connected to any saved network. Is one in range?",
             )
         });
+        if seen.real && !fact("wifi-iface").is_empty() {
+            out.push(wifi_power_row(manifest, fact("wifi-ps")));
+        }
+    }
+    if manifest.hardware.bluetooth {
+        out.push(if fact("bt-installed") != "yes" {
+            Check::new(
+                "Bluetooth",
+                Status::Fail,
+                "not installed. Build again, then `muxtra update`",
+            )
+        } else if !seen.real {
+            Check::new(
+                "Bluetooth",
+                Status::RealMac,
+                "installed. Can't be tested in a VM, needs a real Mac",
+            )
+        } else if fact("bt-adapters").parse::<u32>().unwrap_or(0) == 0 {
+            Check::new("Bluetooth", Status::Fail, "no Bluetooth hardware found")
+        } else if fact("bt-service") != "active" {
+            Check::new(
+                "Bluetooth",
+                Status::Fail,
+                "the Bluetooth service is not running",
+            )
+        } else if fact("bt-powered") == "yes" {
+            Check::new("Bluetooth", Status::Pass, "on and ready to pair")
+        } else {
+            Check::new(
+                "Bluetooth",
+                Status::Fail,
+                "found, but switched off. `bluetoothctl power on` switches it on",
+            )
+        });
     }
     if network.contains(&Network::Thunderbolt) {
         let tb_net = fact("tb-net");
@@ -651,6 +694,38 @@ pub fn report(
         );
     }
     out
+}
+
+/// Wi-Fi power saving on a real Mac, against `hardware.wifi_power_save`.
+fn wifi_power_row(manifest: &Manifest, state: &str) -> Check {
+    const NAME: &str = "Wi-Fi power saving";
+    match (manifest.hardware.wifi_power_save, state) {
+        (false, "off") => Check::new(
+            NAME,
+            Status::Pass,
+            "off, so other machines reach this Mac even when it is idle",
+        ),
+        (false, "on") => Check::new(
+            NAME,
+            Status::Fail,
+            "on, so other machines may not reach this Mac while it is idle. `muxtra update` turns it off",
+        ),
+        (true, "on") => Check::new(
+            NAME,
+            Status::Pass,
+            "on, as muxtra.toml asks (hardware.wifi_power_save): saves power, but other machines may not reach this Mac while it is idle",
+        ),
+        (true, "off") => Check::new(
+            NAME,
+            Status::Fail,
+            "off, but muxtra.toml turns it on (hardware.wifi_power_save). `muxtra update` turns it on",
+        ),
+        _ => Check::new(
+            NAME,
+            Status::Untested,
+            "the Wi-Fi driver does not say whether it saves power",
+        ),
+    }
 }
 
 /// How many rows came out each way, for the summary line.
@@ -869,6 +944,7 @@ mod tests {
             ("tb-domains", "2"),
             ("tb-net", ""),
             ("tb-driver", "yes"),
+            ("wifi-ps", "off"),
         ] {
             f.insert(k.into(), v.into());
         }
@@ -902,8 +978,11 @@ mod tests {
         );
         assert!(row("Tailscale").detail.contains("muxtra tailscale login"));
         let t = tally(&checks);
-        assert_eq!((t.passed, t.failed, t.untested), (17, 0, 1));
+        assert_eq!((t.passed, t.failed, t.untested), (18, 0, 1));
         assert_eq!(row("Ping").status, Status::Pass);
+        assert_eq!(row("Wi-Fi power saving").status, Status::Pass);
+        // Not asked for, so no Bluetooth row.
+        assert!(!checks.iter().any(|c| c.name == "Bluetooth"));
         assert!(row("Claude Code").detail.contains("muxtra claude login"));
     }
 
@@ -925,14 +1004,65 @@ mod tests {
     }
 
     #[test]
-    fn ping_is_checked() {
-        let (m, p) = setup(AGENT);
-        let mut facts = healthy();
+    fn wifi_power_saving_and_ping() {
+        let (m, p) = setup(&AGENT.replace("iMac14,4", "MacBookPro13,3"));
+        let mut facts = real_mac();
+        facts.insert("wifi-ps".into(), "on".into());
         facts.insert("ping".into(), "no".into());
-        let checks = report(&m, &p, &seen(), &facts);
-        let ping = checks.iter().find(|c| c.name == "Ping").unwrap();
-        assert_eq!(ping.status, Status::Fail);
-        assert!(probe_script(&m).contains("fact ping yes"));
+        let checks = report(&m, &p, &real_seen(), &facts);
+        let row = |n: &str| checks.iter().find(|c| c.name == n).unwrap().clone();
+        assert_eq!(row("Wi-Fi power saving").status, Status::Fail);
+        assert!(row("Wi-Fi power saving").detail.contains("muxtra update"));
+        assert_eq!(row("Ping").status, Status::Fail);
+        // Turned on in muxtra.toml: on passes, off does not.
+        let (on, p_on) = setup(&format!(
+            "{}\n[hardware]\nwifi_power_save = true\n",
+            AGENT.replace("iMac14,4", "MacBookPro13,3")
+        ));
+        let ps = |facts: &BTreeMap<String, String>| {
+            report(&on, &p_on, &real_seen(), facts)
+                .into_iter()
+                .find(|c| c.name == "Wi-Fi power saving")
+                .unwrap()
+        };
+        assert_eq!(ps(&facts).status, Status::Pass);
+        facts.insert("wifi-ps".into(), "off".into());
+        assert_eq!(ps(&facts).status, Status::Fail);
+        // Only real Macs have Wi-Fi to ask.
+        let vm = report(&m, &p, &seen(), &healthy());
+        assert!(!vm.iter().any(|c| c.name == "Wi-Fi power saving"));
+        let script = probe_script(&m);
+        assert!(script.contains("get power_save"));
+        assert!(script.contains("fact ping yes"));
+    }
+
+    #[test]
+    fn bluetooth_row_when_asked_for() {
+        let text = format!(
+            "{}\n[hardware]\nbluetooth = true\n",
+            AGENT.replace("iMac14,4", "MacBookPro13,3")
+        );
+        let (m, p) = setup(&text);
+        assert!(probe_script(&m).contains("bluetoothctl show"));
+        let mut facts = real_mac();
+        let bt = |facts: &BTreeMap<String, String>, seen: &Observed| {
+            report(&m, &p, seen, facts)
+                .into_iter()
+                .find(|c| c.name == "Bluetooth")
+                .unwrap()
+        };
+        assert_eq!(bt(&facts, &real_seen()).status, Status::Fail);
+        facts.insert("bt-installed".into(), "yes".into());
+        assert_eq!(bt(&facts, &seen()).status, Status::RealMac);
+        assert_eq!(
+            bt(&facts, &real_seen()).detail,
+            "no Bluetooth hardware found"
+        );
+        facts.insert("bt-adapters".into(), "1".into());
+        facts.insert("bt-service".into(), "active".into());
+        assert_eq!(bt(&facts, &real_seen()).status, Status::Fail);
+        facts.insert("bt-powered".into(), "yes".into());
+        assert_eq!(bt(&facts, &real_seen()).status, Status::Pass);
     }
 
     #[test]

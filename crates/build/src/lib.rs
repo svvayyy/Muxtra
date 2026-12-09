@@ -170,6 +170,9 @@ pub fn plan(manifest: &Manifest, inputs: &Inputs) -> Result<Plan, PlanError> {
     if has(Remote::Ssh) {
         add("openssh-server");
     }
+    if manifest.hardware.bluetooth {
+        add("bluez");
+    }
     if has(Remote::Mosh) {
         add("mosh");
     }
@@ -254,6 +257,8 @@ pub fn plan(manifest: &Manifest, inputs: &Inputs) -> Result<Plan, PlanError> {
         flag(network.contains(&Network::Thunderbolt)),
     );
     var("TAILSCALE_SERVER", &tailscale_server);
+    var("WITH_BLUETOOTH", flag(manifest.hardware.bluetooth));
+    var("WIFI_POWER_SAVE", flag(manifest.hardware.wifi_power_save));
     var("MODULE_LABEL", &modules_label);
     config.push_str(&format!("SSH_KEYS=({})\n", quote_list(&inputs.ssh_keys)));
     config.push_str(&format!("START=({})\n", quote_list(&start)));
@@ -810,6 +815,8 @@ mod tests {
             "WIFI_COUNTRY",
             "DEBUG_LOGS",
             "LOCKED",
+            "WITH_BLUETOOTH",
+            "WIFI_POWER_SAVE",
         ] {
             assert!(
                 BUILDER_SH.contains(&format!("${var}"))
@@ -839,6 +846,19 @@ mod country_tests {
         assert!(p.packages.iter().any(|x| x == "iw"));
         // Ping works for every user, through Debian's usual kernel settings.
         assert!(p.packages.iter().any(|x| x == "linux-sysctl-defaults"));
+        // Bluetooth is off and Wi-Fi does not doze, unless muxtra.toml says so.
+        assert!(!p.packages.iter().any(|x| x == "bluez"));
+        assert!(p.config_sh.contains("WITH_BLUETOOTH='0'\n"));
+        assert!(p.config_sh.contains("WIFI_POWER_SAVE='0'\n"));
+        let on = Manifest::parse(&format!(
+            "{}\n[hardware]\nbluetooth = true\nwifi_power_save = true\n",
+            include_str!("../../../starters/agent.toml")
+        ))
+        .unwrap();
+        let p_on = plan(&on, &inputs).unwrap();
+        assert!(p_on.packages.iter().any(|x| x == "bluez"));
+        assert!(p_on.config_sh.contains("WITH_BLUETOOTH='1'\n"));
+        assert!(p_on.config_sh.contains("WIFI_POWER_SAVE='1'\n"));
         inputs.wifi_country = Some("usa; rm -rf /".into());
         assert!(
             plan(&m, &inputs)

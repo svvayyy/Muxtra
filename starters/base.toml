@@ -22,3 +22,7 @@ tools   = []
 [boot]
 start  = ["sshd"]                  # background services started at boot
 locked = ["bootloader", "kernel"]  # agents cannot change these until you run `muxtra unlock`
+
+# [hardware]               # all off unless turned on
+# bluetooth = true
+# wifi_power_save = true   # saves power, but other machines may not reach an idle Mac

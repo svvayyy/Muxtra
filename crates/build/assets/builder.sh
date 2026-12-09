@@ -569,6 +569,24 @@ EOF
     chmod 0600 "$TARGET/var/lib/iwd/${WIFI_FILES[$i]}"
   done
   in_target systemctl enable iwd >/dev/null
+  # Wi-Fi stays awake unless hardware.wifi_power_save is on. A Broadcom
+  # chip that dozes misses the address requests (ARP) other machines send,
+  # so a Mac that sat idle could not be reached until it sent something
+  # itself. Every Wi-Fi interface gets the setting when it appears,
+  # including the one iwd makes when it starts; the driver keeps it when
+  # the interface goes down and up.
+  power_save=off
+  [ "$WIFI_POWER_SAVE" = 1 ] && power_save=on
+  cat > "$TARGET/etc/udev/rules.d/70-muxtra-wifi-power.rules" <<EOF
+# Muxtra: Wi-Fi power saving $power_save (hardware.wifi_power_save in muxtra.toml).
+ACTION=="add", SUBSYSTEM=="net", KERNEL=="wl*", RUN+="/usr/sbin/iw dev %k set power_save $power_save"
+EOF
+fi
+if [ "$WITH_BLUETOOTH" = 1 ]; then
+  # Bluetooth (hardware.bluetooth). The Broadcom chips in these Macs start
+  # from the firmware in their own ROM: no Broadcom patch files are needed
+  # or shipped.
+  in_target systemctl enable bluetooth.service >/dev/null
 fi
 in_target systemctl enable systemd-networkd systemd-resolved avahi-daemon >/dev/null
 # Never hold up boot waiting for a cable that is not plugged in.

@@ -27,6 +27,30 @@ pub struct Manifest {
     /// Optional settings for the tailscale module.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tailscale: Option<Tailscale>,
+    /// Optional settings for the Mac's own hardware. Everything here is off
+    /// unless it is turned on.
+    #[serde(default, skip_serializing_if = "Hardware::is_default")]
+    pub hardware: Hardware,
+}
+
+/// Settings for the Mac's own hardware.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Hardware {
+    /// Bluetooth: installs BlueZ and starts it at boot. Off by default.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub bluetooth: bool,
+    /// Let Wi-Fi doze between packets to save power. Off by default: while
+    /// it dozes, other machines on the network may not reach this Mac until
+    /// it sends something itself.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub wifi_power_save: bool,
+}
+
+impl Hardware {
+    fn is_default(&self) -> bool {
+        *self == Hardware::default()
+    }
 }
 
 /// What this machine is.
@@ -324,6 +348,13 @@ impl Manifest {
                 );
             }
         }
+        if self.hardware.wifi_power_save && !self.modules.network.contains(&Network::Wifi) {
+            problem(
+                "hardware.wifi_power_save",
+                "is on, but \"wifi\" is not in modules.network. Add it there or remove this line."
+                    .to_string(),
+            );
+        }
         if self.tailscale.is_some() && !self.modules.remote.contains(&Remote::Tailscale) {
             problem(
                 "tailscale",
@@ -588,6 +619,26 @@ locked = ["bootloader", "kernel"]
             err.contains("claude-code") && err.contains("codex"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn hardware_is_off_unless_turned_on() {
+        let m = Manifest::parse(AGENT_BOX).unwrap();
+        assert_eq!(m.hardware, Hardware::default());
+        // Nothing extra appears when it is all off.
+        assert!(!m.to_toml().contains("[hardware]"));
+        let on = format!("{AGENT_BOX}\n[hardware]\nbluetooth = true\nwifi_power_save = true\n");
+        let m = Manifest::parse(&on).unwrap();
+        assert!(m.hardware.bluetooth && m.hardware.wifi_power_save);
+        assert_eq!(Manifest::parse(&m.to_toml()).unwrap(), m);
+        let typo = format!("{AGENT_BOX}\n[hardware]\nbluetoth = true\n");
+        assert!(matches!(Manifest::parse(&typo), Err(Error::Syntax(_))));
+        let no_wifi = with(
+            "network = [\"ethernet\", \"wifi\", \"thunderbolt\"]",
+            "network = [\"ethernet\"]",
+        );
+        let no_wifi = format!("{no_wifi}\n[hardware]\nwifi_power_save = true\n");
+        assert_eq!(problems(&no_wifi), ["hardware.wifi_power_save"]);
     }
 
     #[test]
