@@ -295,8 +295,15 @@ pub fn build_raw(job: &Job, yes: bool) -> Result<PathBuf, Failure> {
     cmd.args(["-accel", accel, "-smp", &cpus.to_string(), "-m", "3072"])
         .args(["-display", "none", "-monitor", "none", "-serial"])
         .arg(format!("file:{}", console.display()))
+        // The builder's own disk starts first. Without an order, an Intel
+        // host's BIOS may try the blank output disk and stop there with
+        // "No bootable device" (on a screen nobody sees).
         .arg("-drive")
-        .arg(format!("if=virtio,file={},format=qcow2", overlay.display()))
+        .arg(format!(
+            "if=none,id=system,file={},format=qcow2",
+            overlay.display()
+        ))
+        .args(["-device", "virtio-blk-pci,drive=system,bootindex=0"])
         .arg("-drive")
         .arg(format!(
             "if=virtio,file={},format=raw,readonly=on",
