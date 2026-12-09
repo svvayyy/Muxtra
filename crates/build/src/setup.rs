@@ -92,7 +92,7 @@ impl fmt::Display for Family {
 
 /// Everything the first start sets up. Secrets (the password hash and the
 /// Wi-Fi keys) are wiped from the Mac once they are applied.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
     /// The family of the image these settings are for. Kept in the file,
     /// so an image with settings in it still says which Macs it is for.
@@ -127,8 +127,61 @@ pub struct Settings {
     pub wifi_on: bool,
     pub bluetooth: bool,
     pub wifi_power_save: bool,
+    /// Minutes with no typing before the screen turns off; 0 keeps it on.
+    /// Settings written before this existed do not say: then it is
+    /// [`muxtra_manifest::SCREEN_OFF_MINUTES`].
+    pub screen_off_minutes: u8,
     /// Build Broadcom's wl Wi-Fi driver on the Mac at the first start.
     pub wl: bool,
+}
+
+impl Default for Settings {
+    /// What a settings file that says nothing means: everything off or
+    /// empty, and the screen turning off after the usual time.
+    fn default() -> Settings {
+        Settings {
+            family: None,
+            name: String::new(),
+            user: String::new(),
+            password_hash: None,
+            sudo_password: false,
+            ssh_keys: Vec::new(),
+            login_keys: Vec::new(),
+            wifi: Vec::new(),
+            agents: Vec::new(),
+            tools: Vec::new(),
+            start: Vec::new(),
+            tailscale_server: None,
+            kernel_args: Vec::new(),
+            locked: Vec::new(),
+            ssh: false,
+            ethernet: false,
+            thunderbolt: false,
+            wifi_on: false,
+            bluetooth: false,
+            wifi_power_save: false,
+            screen_off_minutes: SCREEN_OFF_DEFAULT,
+            wl: false,
+        }
+    }
+}
+
+/// The usual minutes before the screen turns off, as the settings hold it.
+const SCREEN_OFF_DEFAULT: u8 = muxtra_manifest::SCREEN_OFF_MINUTES as u8;
+/// The most minutes the settings may ask for.
+const SCREEN_OFF_MAX: u8 = muxtra_manifest::SCREEN_OFF_MINUTES_MAX as u8;
+
+/// Reads `screen-off-minutes`: 0 to 60 in plain digits, exactly what the
+/// first start accepts.
+fn screen_minutes(text: &str) -> Result<u8, String> {
+    let plain = !text.is_empty()
+        && text.len() <= 2
+        && text.bytes().all(|b| b.is_ascii_digit())
+        && (text == "0" || !text.starts_with('0'));
+    text.parse::<u8>()
+        .ok()
+        .filter(|m| plain && *m <= SCREEN_OFF_MAX)
+        .ok_or_else(|| format!("\"{text}\" is not a number of minutes from 0 to {SCREEN_OFF_MAX}."))
 }
 
 /// Firmware and driver packages a family's image carries: everything its
@@ -313,6 +366,13 @@ pub fn from_manifest(
         wifi_on,
         bluetooth: manifest.hardware.bluetooth,
         wifi_power_save: manifest.hardware.wifi_power_save,
+        screen_off_minutes: screen_minutes(&manifest.hardware.screen_off_minutes.to_string())
+            .map_err(|_| {
+                PlanError(format!(
+                    "hardware.screen_off_minutes is {}, but it counts minutes from 1 to {SCREEN_OFF_MAX}. Use 0 to keep the screen on.",
+                    manifest.hardware.screen_off_minutes
+                ))
+            })?,
         // Only with Wi-Fi on: without it, the driver is not needed and must
         // not hold up the first start.
         wl: wifi_on && hardware::packages(model).contains(&"broadcom-sta-dkms"),
@@ -383,6 +443,7 @@ pub fn render(s: &Settings) -> String {
     line("wifi-on", yes(s.wifi_on));
     line("bluetooth", yes(s.bluetooth));
     line("wifi-power-save", yes(s.wifi_power_save));
+    line("screen-off-minutes", &s.screen_off_minutes.to_string());
     line("wl", yes(s.wl));
     out.push_str("end\n");
     out
@@ -443,6 +504,7 @@ pub fn parse(text: &str) -> Result<Settings, String> {
             "wifi-on" => s.wifi_on = flag(v)?,
             "bluetooth" => s.bluetooth = flag(v)?,
             "wifi-power-save" => s.wifi_power_save = flag(v)?,
+            "screen-off-minutes" => s.screen_off_minutes = screen_minutes(v)?,
             "wl" => s.wl = flag(v)?,
             _ => {}
         }
@@ -520,6 +582,12 @@ pub fn check(s: &Settings) -> Result<(), String> {
         if !["bootloader", "kernel", "ssh"].contains(&l.as_str()) {
             return Err(format!("\"{l}\" cannot be locked."));
         }
+    }
+    if s.screen_off_minutes > SCREEN_OFF_MAX {
+        return Err(format!(
+            "The screen cannot wait {} minutes to turn off: {SCREEN_OFF_MAX} at most.",
+            s.screen_off_minutes
+        ));
     }
     Ok(())
 }
@@ -682,7 +750,7 @@ mod tests {
         assert!(!s.wl);
         let text = render(&s);
         assert!(text.starts_with("muxtra-setup 1\nfamily intel\nname agent-box\n"));
-        assert!(text.ends_with("wl no\nend\n"));
+        assert!(text.ends_with("screen-off-minutes 10\nwl no\nend\n"));
         // The Wi-Fi password never appears; only the derived key does.
         assert!(text.contains("wifi "));
         assert_eq!(parse(&text).unwrap(), s);
@@ -699,6 +767,59 @@ mod tests {
         let padded = String::from_utf8(fill(&text).unwrap()).unwrap();
         assert_eq!(padded.len(), SLOT_BYTES);
         assert_eq!(parse(&padded).unwrap(), s);
+    }
+
+    #[test]
+    fn screen_off_minutes_come_through() {
+        let with = |minutes: &str| {
+            manifest(&format!(
+                "{AGENT}\n[hardware]\nscreen_off_minutes = {minutes}\n"
+            ))
+        };
+        let usual = from_manifest(&manifest(AGENT), &inputs(), Family::Intel).unwrap();
+        assert_eq!(usual.screen_off_minutes, 10);
+        for minutes in [0u8, 1, 9, 10, 45, 60] {
+            let s = from_manifest(&with(&minutes.to_string()), &inputs(), Family::Intel).unwrap();
+            assert_eq!(s.screen_off_minutes, minutes);
+            let text = render(&s);
+            assert!(text.contains(&format!("\nscreen-off-minutes {minutes}\n")));
+            assert_eq!(parse(&text).unwrap(), s);
+        }
+        // Settings from before this existed (an older installer, or an
+        // older Muxtra handing over to an update) do not have the line:
+        // the screen then turns off after the usual 10 minutes.
+        let text = render(&usual);
+        let old = text.replace("screen-off-minutes 10\n", "");
+        assert!(!old.contains("screen-off"));
+        assert_eq!(parse(&old).unwrap(), usual);
+        let never = from_manifest(&with("0"), &inputs(), Family::Intel).unwrap();
+        let old = render(&never).replace("screen-off-minutes 0\n", "");
+        assert_eq!(parse(&old).unwrap().screen_off_minutes, 10);
+        // Only 0 to 60 in plain digits, as the first start reads it.
+        for bad in [
+            "61", "600", "-1", "+5", "010", "00", "ten", "", "1 0", "5.5",
+        ] {
+            let broken = text.replace(
+                "screen-off-minutes 10\n",
+                &format!("screen-off-minutes {bad}\n"),
+            );
+            assert!(parse(&broken).is_err(), "{bad:?}");
+        }
+        let mut too_long = usual.clone();
+        too_long.screen_off_minutes = 61;
+        assert!(check(&too_long).unwrap_err().contains("60 at most"));
+        assert_eq!(Settings::default().screen_off_minutes, 10);
+        // A manifest made in code with a time that cannot be is refused in
+        // plain words, not passed on.
+        let mut m = manifest(AGENT);
+        m.hardware.screen_off_minutes = 90;
+        let err = from_manifest(&m, &inputs(), Family::Intel).unwrap_err().0;
+        assert!(err.contains("hardware.screen_off_minutes is 90"), "{err}");
+        // The first start and an update's handoff use the same pattern.
+        let pattern = "^([0-9]|[1-5][0-9]|60)$";
+        assert!(SETUP_SH.contains(&format!("\"$value\" '{pattern}'")));
+        assert!(crate::MUXTRA_SLOT.contains(&format!("=~ {pattern} ]] || screen=10")));
+        assert!(SETUP_SH.contains("\nSCREEN_OFF_MINUTES=10\n"));
     }
 
     #[test]
@@ -811,6 +932,7 @@ mod tests {
             "wifi-on",
             "bluetooth",
             "wifi-power-save",
+            "screen-off-minutes",
             "wl",
         ] {
             assert!(

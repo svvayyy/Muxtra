@@ -100,6 +100,8 @@ wipe() {
 
 NAME="" USER_NAME="" PASSWORD_HASH="" SUDO_PASSWORD=no TAILSCALE_SERVER="" KERNEL_ARGS=""
 LOCKED="" SSH=no ETHERNET=no THUNDERBOLT=no WIFI_ON=no BLUETOOTH=no WIFI_POWER_SAVE=no WL=no
+# Settings written before this one existed do not have it: the usual 10.
+SCREEN_OFF_MINUTES=10
 KEYS=() LOGIN_KEYS=() WIFI=() AGENTS=() TOOLS=() START=()
 
 valid_or_die() { [[ "$2" =~ $3 ]] || die "The settings file has a bad $1 line, so nothing was set up from it."; }
@@ -157,6 +159,8 @@ read_settings() {
     wifi-on) yes_no wifi-on "$value"; WIFI_ON="$value" ;;
     bluetooth) yes_no bluetooth "$value"; BLUETOOTH="$value" ;;
     wifi-power-save) yes_no wifi-power-save "$value"; WIFI_POWER_SAVE="$value" ;;
+    screen-off-minutes)
+      valid_or_die screen-off-minutes "$value" '^([0-9]|[1-5][0-9]|60)$'; SCREEN_OFF_MINUTES="$value" ;;
     wl) yes_no wl "$value"; WL="$value" ;;
     *) ;;
     esac
@@ -371,6 +375,19 @@ EOF
   fi
 }
 
+# Minutes with no typing before the screen turns off (0: never). Only the
+# file is written here; muxtra-screen-off.service, which starts after this
+# setup, reads it. Never fails: a screen that turns off at the image's own
+# time must not stop the first start (an update would go back for it).
+step_screen() {
+  local file=/etc/muxtra/screen-off-minutes
+  if ! { printf '%s\n' "$SCREEN_OFF_MINUTES" >"$file.new" && chmod 0644 "$file.new" && mv -f "$file.new" "$file"; }; then
+    echo "muxtra-setup: could not save when the screen turns off, so it keeps the time this image came with." >&2
+    rm -f "$file.new" || true
+  fi
+  return 0
+}
+
 step_network() {
   if [ "$ETHERNET" = no ]; then rm -f /etc/systemd/network/20-ethernet.network; fi
   if [ "$THUNDERBOLT" = no ]; then rm -f /etc/systemd/network/30-thunderbolt.network; fi
@@ -473,6 +490,7 @@ early() {
   run_step locks "Could not set up the locks." step_locks
   run_step wifi "Could not save the Wi-Fi networks." step_wifi
   run_step network "Could not set up the network." step_network
+  run_step screen "Could not save when the screen turns off." step_screen
   run_step services "Could not turn on the services in the settings." step_services
   run_step kernel-args "Could not save this Mac's kernel options." step_kernel_args
   run_step firmware "Could not install Apple's Wi-Fi firmware from macOS." step_firmware
