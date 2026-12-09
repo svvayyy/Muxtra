@@ -266,6 +266,26 @@ pub fn sha512_file(path: &Path) -> Result<String, Failure> {
         .collect())
 }
 
+/// SHA-256 of a file, as lowercase hex.
+pub fn sha256_file(path: &Path) -> Result<String, Failure> {
+    use sha2::{Digest, Sha256};
+    let mut file = fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect())
+}
+
 /// Makes the cloud-init seed disc (an ISO labelled "cidata").
 pub fn make_seed_iso(dir: &Path, iso: &Path) -> Result<(), Failure> {
     let _ = fs::remove_file(iso);

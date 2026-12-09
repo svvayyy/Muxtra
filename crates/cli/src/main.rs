@@ -10,6 +10,7 @@ mod check;
 mod files;
 mod firmware;
 mod host;
+mod images;
 mod keys;
 mod locks;
 mod new;
@@ -60,6 +61,9 @@ enum Command {
     /// The admin step of poof that writes the drive
     #[command(name = "poof-write", hide = true)]
     PoofWrite(poof::PoofWriteArgs),
+    /// Ready-made images, for the release pipeline and tests
+    #[command(hide = true)]
+    Image(images::ImageArgs),
     /// Set or remove the password for the Mac's own keyboard
     Passwd(passwd::PasswdArgs),
     /// Save, list or forget Wi-Fi networks for the Mac
@@ -122,6 +126,7 @@ fn main() -> ExitCode {
         Command::Unlock(args) => locks::run_unlock(args),
         Command::Lock(args) => locks::run_lock(args),
         Command::PoofWrite(args) => poof::write(args),
+        Command::Image(args) => images::run(args),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

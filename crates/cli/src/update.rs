@@ -36,7 +36,22 @@ pub struct UpdateArgs {
     /// Print the result as JSON, for agents and scripts
     #[arg(long)]
     json: bool,
+    /// Send this image instead of building one from muxtra.toml: a
+    /// ready-made image (`.img` or `.img.zst`), set up for this Mac at its
+    /// first start from the Mac's own settings
+    #[arg(long, conflicts_with = "ready_made")]
+    image: Option<std::path::PathBuf>,
+    /// Send the ready-made image for this version of Muxtra, downloaded
+    /// from its release, instead of building one
+    #[arg(long)]
+    ready_made: bool,
 }
+
+/// Prints "t2" on a Mac with Apple's T2 chip (its PCI bridge, 106b:1801 or
+/// 106b:1802).
+/// Prints "intel" when it could read the PCI devices and none is a T2,
+/// nothing when it could not read them.
+const T2_PROBE: &str = "n=0; for d in /sys/bus/pci/devices/*; do v=$(cat \"$d/vendor\" 2>/dev/null) || continue; n=$((n + 1)); [ \"$v\" = 0x106b ] && case \"$(cat \"$d/device\")\" in 0x1801|0x1802) echo t2; exit 0 ;; esac; done; [ \"$n\" -gt 0 ] && echo intel; true";
 
 /// How long a restart may take, including three failed tries of a broken
 /// update before the Mac goes back.
@@ -46,7 +61,8 @@ pub fn run(args: UpdateArgs) -> Result<(), Failure> {
     if args.json {
         style::send_progress_to_stderr();
     }
-    let p = build::prepare(&args.manifest.manifest)?;
+    let ready_made = args.image.is_some() || args.ready_made;
+    let p = build::prepare_for(&args.manifest.manifest, ready_made)?;
     let name = p.manifest.system.name.clone();
     if !p
         .manifest
@@ -59,17 +75,52 @@ pub fn run(args: UpdateArgs) -> Result<(), Failure> {
         ));
     }
     let o = style::progress();
-    if let Some(why) = p.needs_build() {
-        say(&o.paint(Role::Dim, why));
-        build::build_image(&p, args.yes)?;
-        say("");
-    }
     let mac = Mac::new(
         args.host.clone(),
         &name,
         &p.manifest.user.name,
         p.identities.clone(),
     );
+    let image = if ready_made {
+        // Ask the Mac itself whether it has a T2 chip: Muxtra's own list
+        // does not know every model, and muxtra.toml may be wrong.
+        let seen = mac.run(T2_PROBE, None)?;
+        let t2 = match seen.trim() {
+            "t2" => true,
+            "intel" => false,
+            _ => {
+                return Err(Failure(format!(
+                    "Could not tell whether {name} has a T2 chip, so Muxtra cannot pick its ready-made image. Use `muxtra update` without --ready-made or --image."
+                )));
+            }
+        };
+        if muxtra_build::hardware::is_t2(&p.manifest.system.mac) != t2 {
+            return Err(Failure(format!(
+                "muxtra.toml says {name} is a {}, but it {} a T2 chip. Set mac in muxtra.toml to its model (`cat /sys/class/dmi/id/product_name` on it).",
+                p.manifest.system.mac,
+                if t2 { "has" } else { "does not have" }
+            )));
+        }
+        let family = muxtra_build::setup::Family::for_model(&p.manifest.system.mac, t2);
+        let image = crate::images::pick(args.image.as_deref(), family)?;
+        if let Some((_, _, for_family)) = crate::images::placeholder_in(&image)?
+            && for_family != family
+        {
+            return Err(Failure(format!(
+                "That ready-made image is for {}, and {name} is one of the {}.",
+                for_family.name(),
+                family.name()
+            )));
+        }
+        image
+    } else {
+        if let Some(why) = p.needs_build() {
+            say(&o.paint(Role::Dim, why));
+            build::build_image(&p, args.yes)?;
+            say("");
+        }
+        p.image()
+    };
 
     // What the Mac runs now.
     let before = mac.run("sudo -n muxtra-slot status 2>&1", None)?;
@@ -84,8 +135,20 @@ pub fn run(args: UpdateArgs) -> Result<(), Failure> {
         )));
     }
     let target = slots::other(before.running);
+    // A ready-made image has no user or keys of its own: the Mac's own
+    // muxtra-slot hands its settings over, which older ones cannot.
+    if crate::images::placeholder_in(&image)?.is_some() {
+        let can = mac.run(
+            "grep -qx '# muxtra-setup-handoff 2' /usr/sbin/muxtra-slot && echo yes || echo no",
+            None,
+        )?;
+        if can.trim() != "yes" {
+            return Err(Failure(format!(
+                "{name} runs a Muxtra too old to take a ready-made image (it could not hand its settings over, and nobody could sign in afterwards). Update it once from muxtra.toml with `muxtra update`, then try again."
+            )));
+        }
+    }
 
-    let image = p.image();
     let parts = disk::read_gpt(&read_head(&image)?)?;
     let part = slots::update_partition(&parts)
         .ok_or_else(|| Failure("The image has no system slot. Build it again.".to_string()))?

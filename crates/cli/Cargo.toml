@@ -20,6 +20,8 @@ sha-crypt = { version = "0.6", features = ["getrandom"] }
 toml_edit = "0.25"
 sha2 = "0.11"
 serde_json = { version = "1", features = ["preserve_order"] }
+# Ready-made images are zstd files. Pure Rust, so the CLI builds anywhere.
+ruzstd = "0.8"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

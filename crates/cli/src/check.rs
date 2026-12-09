@@ -37,6 +37,10 @@ pub struct CheckArgs {
     /// Where to reach the real Mac, like an IP address. Implies --real
     #[arg(long, conflicts_with = "stay")]
     host: Option<String>,
+    /// Boot this image instead of building one from muxtra.toml (like a
+    /// ready-made image with your settings written into it)
+    #[arg(long, conflicts_with_all = ["real", "host"])]
+    image: Option<PathBuf>,
 }
 
 /// Longest wait for the login prompt (emulated Intel boots are slower).
@@ -68,11 +72,20 @@ pub fn run(args: CheckArgs) -> Result<(), Failure> {
     }
     let p = build::prepare(&args.manifest.manifest)?;
     let o = style::progress();
-    if let Some(why) = p.needs_build() {
-        say(&o.paint(Role::Dim, why));
-        build::build_image(&p, args.yes)?;
-        say("");
-    }
+    let image = match &args.image {
+        Some(path) if path.is_file() => path.clone(),
+        Some(path) => {
+            return Err(Failure(format!("There is no image at {}.", path.display())));
+        }
+        None => {
+            if let Some(why) = p.needs_build() {
+                say(&o.paint(Role::Dim, why));
+                build::build_image(&p, args.yes)?;
+                say("");
+            }
+            p.image()
+        }
+    };
 
     let qemu = host::ensure_qemu(Arch::host(), args.yes)?;
     let (code, vars_template) = host::x86_firmware(&qemu)?;
@@ -114,7 +127,7 @@ pub fn run(args: CheckArgs) -> Result<(), Failure> {
         .arg("-drive")
         .arg(format!(
             "if=virtio,file={},format=raw,snapshot=on",
-            p.image().display()
+            image.display()
         ))
         .arg("-nic")
         .arg(format!(
@@ -185,7 +198,7 @@ pub fn run(args: CheckArgs) -> Result<(), Failure> {
             "ok": failed == 0,
             "name": name,
             "mac": p.manifest.system.mac,
-            "image": p.image(),
+            "image": image,
             "passed": passed,
             "failed": failed,
             "needs_real_mac": counts.real_mac,
