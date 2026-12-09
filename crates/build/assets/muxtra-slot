@@ -726,6 +726,83 @@ cmd_refresh() {
   echo "Slot $(upper "$slot") starts Linux $version."
 }
 
+# Handoff format for updates into a ready-made image. `muxtra update`
+# checks for this exact line before it sends one:
+# muxtra-setup-handoff 2
+#
+# An update can be a ready-made image (no user, keys or name of its own;
+# /etc/muxtra/family). Its first start sets it up from a settings file
+# (see /usr/lib/muxtra/setup), which is written here from the running
+# system: the same name, user, password, keys, locks and hardware options.
+# Wi-Fi networks come along through MERGE, Apple's Wi-Fi firmware and this
+# model's kernel options are copied straight into the new root.
+ready_made() { [ -e "$1/etc/muxtra/family" ] && [ ! -e "$1/var/lib/muxtra/setup/early-done" ]; }
+setup_for_ready_made() {
+  local new="$1" user="" hash="" key a word args=() newline
+  user="$(cat /etc/muxtra/user 2>/dev/null)" || user=""
+  if [ -z "$user" ]; then
+    for word in $(getent group sudo | cut -d: -f4 | tr ',' ' '); do
+      [ "$(id -u "$word" 2>/dev/null || echo 0)" -ge 1000 ] && [ -d "/home/$word" ] && { user="$word"; break; }
+    done
+  fi
+  [ -n "$user" ] || die "Could not tell which user this Mac has, so the ready-made image could not be set up for it."
+  # A hash; empty when there is no password (signs in on its own at the
+  # keyboard); "!" when the password is locked, which must stay locked.
+  hash="$(getent shadow "$user" | cut -d: -f2)"
+  case "$hash" in
+    '$'*) [[ "$hash" =~ ^\$[A-Za-z0-9./\$=,]+$ ]] || hash="!" ;;
+    '') ;;
+    *) hash="!" ;;
+  esac
+  # This model's kernel options: what the running system has beyond the
+  # update's own (t2linux's options are in both on T2 Macs).
+  newline="$(cat "$new/etc/kernel/cmdline")"
+  for word in $(cat /etc/kernel/cmdline); do
+    case "$word" in root=*|muxtra.*|video=*|init=*) continue ;; esac
+    [[ "$word" =~ ^[A-Za-z0-9_.,=:+-]{1,128}$ ]] || continue
+    case " $newline " in *" $word "*) ;; *) args+=("$word"); newline="$newline $word" ;; esac
+  done
+  echo "$newline" >"$new/etc/kernel/cmdline"
+  on() { if "$@" >/dev/null 2>&1; then echo yes; else echo no; fi; }
+  install -d -m 0700 "$new/etc/muxtra/setup"
+  (
+    umask 077
+    echo "muxtra-setup 1"
+    echo "name $(cat /etc/hostname)"
+    echo "user $user"
+    [ -n "$hash" ] && echo "password $hash"
+    echo "sudo-password $([ -e /etc/sudoers.d/muxtra ] && echo no || echo yes)"
+    sed -n 's/^muxtra namespaces="muxtra" //p' "$APPROVERS" 2>/dev/null | while IFS= read -r key; do
+      [ -n "$key" ] && echo "key $key"
+    done
+    [ -e "/home/$user/.local/bin/claude" ] && echo "agent claude-code"
+    [ -e "/home/$user/.local/bin/codex" ] && echo "agent codex"
+    for a in ssh tailscaled mosh; do
+      systemctl -q is-enabled "$a.service" 2>/dev/null && echo "start $a"
+    done
+    [ -s /etc/muxtra/tailscale-server ] && echo "tailscale-server $(cat /etc/muxtra/tailscale-server)"
+    [ ${#args[@]} -gt 0 ] && echo "kernel-args ${args[*]}"
+    echo "locked $(grep -x -E 'bootloader|kernel|ssh' "$LOCKED_LIST" 2>/dev/null | paste -sd, -)"
+    echo "ssh $([ -e /etc/ssh/sshd_config.d/muxtra.conf ] && [ ! -e /etc/muxtra/ssh-off ] && echo yes || echo no)"
+    echo "ethernet $([ -e /etc/systemd/network/20-ethernet.network ] && echo yes || echo no)"
+    echo "thunderbolt $([ -e /etc/systemd/network/30-thunderbolt.network ] && echo yes || echo no)"
+    echo "wifi-on $(on systemctl -q is-enabled iwd.service)"
+    echo "bluetooth $(on systemctl -q is-enabled bluetooth.service)"
+    echo "wifi-power-save $(on grep -q 'power_save on' /etc/udev/rules.d/70-muxtra-wifi-power.rules)"
+    # Broadcom's wl only matters (and only gates the update) with Wi-Fi on.
+    echo "wl $(systemctl -q is-enabled iwd.service 2>/dev/null && find "/lib/modules/$(uname -r)" -name 'wl.ko*' 2>/dev/null | grep -q . && echo yes || echo no)"
+    echo "end"
+  ) >"$new/etc/muxtra/setup/settings"
+  chmod 0600 "$new/etc/muxtra/setup/settings"
+  # Apple's Wi-Fi firmware (T2 Macs) is never in an image: bring this
+  # Mac's copy along. The update's own files win.
+  if [ -d /lib/firmware/brcm ]; then
+    install -d "$new/lib/firmware/brcm"
+    cp -a -n /lib/firmware/brcm/. "$new/lib/firmware/brcm/"
+  fi
+  echo "The update is a ready-made image: its first start takes this Mac's settings."
+}
+
 # Copies KEEP and MERGE from the running system into a new root.
 carry_state() {
   local new="$1" path
@@ -803,6 +880,7 @@ cmd_install() {
     || die "The update is not a Muxtra system, so it was not installed."
   sed -i -E "s/root=PARTLABEL=muxtra-root-[ab]/root=PARTLABEL=muxtra-root-$new/" "$UPDATE_MNT/etc/kernel/cmdline"
   carry_state "$UPDATE_MNT"
+  ready_made "$UPDATE_MNT" && setup_for_ready_made "$UPDATE_MNT"
   version="$(newest_kernel "$UPDATE_MNT")"
   [ -n "$version" ] || die "The update has no kernel, so it was not installed."
 
@@ -863,11 +941,18 @@ cmd_status() {
 # boot-complete.target. Passing it is what makes a new update stay.
 cmd_health() {
   local problem=""
-  # Muxtra sets up SSH with this file. If it is there, SSH has to run.
-  if [ -e /etc/ssh/sshd_config.d/muxtra.conf ] && ! systemctl -q is-active ssh.service; then
+  # Muxtra sets up SSH with this file. If it is there, SSH has to run,
+  # unless the settings of a ready-made image turned SSH off on purpose
+  # (/etc/muxtra/ssh-off). A masked or disabled SSH server still fails.
+  if [ -e /etc/ssh/sshd_config.d/muxtra.conf ] && [ ! -e /etc/muxtra/ssh-off ] \
+    && ! systemctl -q is-active ssh.service; then
     problem="SSH did not start"
   elif ! mountpoint -q /home; then
     problem="The home partition is not mounted"
+  elif [ -e /etc/muxtra/family ] && [ ! -e /var/lib/muxtra/setup/early-done ]; then
+    # A ready-made image that was not set up has no user or keys: nobody
+    # could get in, so an update like that must not stay.
+    problem="The first start did not set this system up ($(/usr/lib/muxtra/setup status 2>/dev/null || echo see journalctl -u muxtra-setup))"
   fi
   if [ -z "$problem" ]; then
     echo "Slot $(upper "$(running_slot)") works."
