@@ -163,6 +163,8 @@ pub fn probe_script(manifest: &Manifest) -> String {
     // Locks: lock-list, lock-unlocked, lock-esp, lock-record, lock-changed,
     // lock-ssh.
     s.push_str("sudo -n /usr/sbin/muxtra-slot locks --facts 2>/dev/null\n");
+    // The first start of a ready-made image: setup-state, setup-detail.
+    s.push_str("[ -x /usr/lib/muxtra/setup ] && sudo -n /usr/lib/muxtra/setup status --facts 2>/dev/null\n");
     // A missing optional tool (like Node on the base starter) leaves the
     // last test false. That is a fact, not a failed probe.
     s.push_str("exit 0\n");
@@ -342,6 +344,28 @@ fn locks_row(manifest: &Manifest, facts: &BTreeMap<String, String>) -> Check {
             format!("{names} locked, unchanged since Muxtra put them there"),
         )
     }
+}
+
+/// The first start of a ready-made image, if this is one.
+fn setup_row(facts: &BTreeMap<String, String>) -> Option<Check> {
+    let detail = facts.get("setup-detail").cloned().unwrap_or_default();
+    let state = facts.get("setup-state").map(String::as_str)?;
+    const NAME: &str = "First start";
+    Some(match state {
+        "done" => Check::new(
+            NAME,
+            Status::Pass,
+            "set up from the settings the install wrote",
+        ),
+        "working" => Check::new(
+            NAME,
+            Status::Untested,
+            format!("{detail} Run `muxtra check` again in a few minutes"),
+        ),
+        "failed" => Check::new(NAME, Status::Fail, detail),
+        "waiting" => Check::new(NAME, Status::Fail, detail),
+        _ => return None,
+    })
 }
 
 /// Turns everything that was seen into the report rows.
@@ -578,6 +602,9 @@ pub fn report(
     });
 
     out.push(locks_row(manifest, facts));
+    if let Some(row) = setup_row(facts) {
+        out.push(row);
+    }
 
     let memory = fact("memory");
     if !memory.is_empty() {
