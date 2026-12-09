@@ -146,6 +146,14 @@ pub fn blocked_modules(model: &str) -> &'static [&'static str] {
 
 /// Kernel options for a model: t2linux's options on T2 Macs, and the
 /// drivers it must never load.
+///
+/// Never a screen mode (`video=<connector>:<mode>`) unless that mode is in
+/// the connector's own list of modes on that Mac
+/// (`/sys/class/drm/card*-<connector>/modes`), which a build cannot see.
+/// On the 15-inch MacBook Pro 2016 (2880x1800 panel, modes 2880x1800,
+/// 1920x1200 and 1920x1080), `video=eDP-1:1440x900` left the built-in
+/// screen switched off once an external screen was plugged in: the
+/// graphics driver refuses a forced mode the panel does not list.
 pub fn kernel_args(model: &str) -> Vec<String> {
     let mut args: Vec<String> = if is_t2(model) {
         T2_KERNEL_ARGS.iter().map(|a| a.to_string()).collect()
@@ -202,6 +210,17 @@ mod tests {
                 "{}",
                 mac.model
             );
+        }
+    }
+
+    #[test]
+    fn no_model_forces_a_screen_mode() {
+        // See kernel_args: a forced mode the panel does not list can leave
+        // the built-in screen off. A build cannot check the panel's list.
+        for mac in KNOWN {
+            for arg in kernel_args(mac.model) {
+                assert!(!arg.starts_with("video="), "{}: {arg}", mac.model);
+            }
         }
     }
 
