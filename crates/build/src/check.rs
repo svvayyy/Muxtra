@@ -87,6 +87,7 @@ pub fn probe_script(manifest: &Manifest) -> String {
          fact uptime \"$(cut -d. -f1 /proc/uptime)\"\n\
          fact model \"$(cat /sys/class/dmi/id/product_name 2>/dev/null)\"\n\
          timeout 5 bash -c '</dev/tcp/deb.debian.org/443' 2>/dev/null && fact internet yes\n\
+         ping -c 1 -W 2 127.0.0.1 >/dev/null 2>&1 && fact ping yes || fact ping no\n\
          sudo -n true 2>/dev/null && fact sudo nopass || fact sudo pass\n",
     );
     for service in &manifest.boot.start {
@@ -412,6 +413,16 @@ pub fn report(
         Check::new("Internet", Status::Fail, "cannot reach the internet")
     });
 
+    out.push(if fact("ping") == "yes" {
+        Check::new("Ping", Status::Pass, "works for your user")
+    } else {
+        Check::new(
+            "Ping",
+            Status::Fail,
+            "your user is not allowed to ping. Systems built before this was fixed need `muxtra update`",
+        )
+    });
+
     if let Some(major) = plan.node_major {
         let version = fact("node");
         let wanted = format!("v{major}.");
@@ -689,7 +700,7 @@ mod tests {
             "state\trunning\nfailed\t\nrunning\t21\nhostname\tagent-box\nmemory\t239\ndisk\t1100\n\
              parts\tmuxtra-efi,muxtra-root-a,muxtra-root-b,muxtra-home\nsudo\tnopass\nservice:ssh\tactive\nservice:tailscaled\tactive\nnode\tv26.13.1\n\
              tailscale\t1.104.7\ntailscale-state\tNeedsLogin\nmosh\tyes\npkg:git\tinstall ok installed\n\
-             service:iwd\tactive\nwifi-networks\t1\ninternet\tyes\nmemtotal\t1967\n\
+             service:iwd\tactive\nwifi-networks\t1\ninternet\tyes\nping\tyes\nmemtotal\t1967\n\
              agent:claude-code\t2.1.331\nagent:codex\t0.172.0\nagent-in:codex\t1\n\
              lock-list\tbootloader,kernel\nlock-unlocked\t\nlock-esp\tro\nlock-record\tyes\n\
              lock-changed\t\nlock-changed-detail\t\n",
@@ -725,6 +736,7 @@ mod tests {
                 "SSH",
                 "Services",
                 "Internet",
+                "Ping",
                 "Node",
                 "Tailscale",
                 "Claude Code",
@@ -742,7 +754,7 @@ mod tests {
         let t = tally(&checks);
         assert_eq!(
             (t.passed, t.failed, t.real_mac, t.unsupported),
-            (14, 0, 1, 1)
+            (15, 0, 1, 1)
         );
         let detail = |n: &str| checks.iter().find(|c| c.name == n).unwrap().detail.clone();
         assert_eq!(detail("Claude Code"), "2.1.331, not signed in yet");
@@ -890,7 +902,8 @@ mod tests {
         );
         assert!(row("Tailscale").detail.contains("muxtra tailscale login"));
         let t = tally(&checks);
-        assert_eq!((t.passed, t.failed, t.untested), (16, 0, 1));
+        assert_eq!((t.passed, t.failed, t.untested), (17, 0, 1));
+        assert_eq!(row("Ping").status, Status::Pass);
         assert!(row("Claude Code").detail.contains("muxtra claude login"));
     }
 
@@ -909,6 +922,17 @@ mod tests {
         assert_eq!(row("Internet").status, Status::Fail);
         assert_eq!(tally(&checks).failed, 4);
         assert_eq!(running_for(7500), "2 h 5 min");
+    }
+
+    #[test]
+    fn ping_is_checked() {
+        let (m, p) = setup(AGENT);
+        let mut facts = healthy();
+        facts.insert("ping".into(), "no".into());
+        let checks = report(&m, &p, &seen(), &facts);
+        let ping = checks.iter().find(|c| c.name == "Ping").unwrap();
+        assert_eq!(ping.status, Status::Fail);
+        assert!(probe_script(&m).contains("fact ping yes"));
     }
 
     #[test]

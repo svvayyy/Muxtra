@@ -54,6 +54,11 @@ const BASE_PACKAGES: &[&str] = &[
     "kmod",
     "iproute2",
     "iputils-ping",
+    // Debian's usual kernel settings. Among them: ping works for every
+    // user (net.ipv4.ping_group_range), since Debian's ping no longer has
+    // the raw-socket capability. Normally pulled in as a recommendation,
+    // which minimal builds skip.
+    "linux-sysctl-defaults",
     "ca-certificates",
     "curl",
     "gnupg",
@@ -832,6 +837,8 @@ mod country_tests {
         assert!(p.config_sh.contains("WIFI_COUNTRY='US'\n"));
         assert!(p.config_sh.contains("DEBUG_LOGS='1'\n"));
         assert!(p.packages.iter().any(|x| x == "iw"));
+        // Ping works for every user, through Debian's usual kernel settings.
+        assert!(p.packages.iter().any(|x| x == "linux-sysctl-defaults"));
         inputs.wifi_country = Some("usa; rm -rf /".into());
         assert!(
             plan(&m, &inputs)
