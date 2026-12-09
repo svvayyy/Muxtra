@@ -1,7 +1,8 @@
 #!/bin/bash
 # Proves the first start of a ready-made image in a virtual Mac: a fresh
 # image plus the settings an install writes on its boot partition comes up
-# with the right name, user, keys, password, Wi-Fi and locks; the settings
+# with the right name, user, keys, password, Wi-Fi, locks and screen-off
+# time; the settings
 # and their secrets are gone from the boot partition and from the system;
 # the coding agents get set up in the background; and `muxtra check`
 # passes. A second start leaves everything as it is.
@@ -65,6 +66,9 @@ cp "$key.pub" "$work/project/test.pub"
 install -m 0600 "$key" "$work/project/test"
 sed -i.bak -e 's|^ssh_keys *=.*|ssh_keys = ["test.pub"]|' "$work/project/muxtra.toml"
 grep -q '^ssh_keys = \["test.pub"\]' "$work/project/muxtra.toml" || fail "Could not set the test key."
+# A screen-off time that is neither Muxtra's usual 10 minutes nor Linux's
+# own "never", so only the settings can explain it.
+printf '\n[hardware]\nscreen_off_minutes = 7\n' >>"$work/project/muxtra.toml"
 # A throwaway password and Wi-Fi network: only their hash and derived key
 # go into the settings, and both must be gone after the first start.
 password="$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n')"
@@ -75,6 +79,7 @@ printf '%s\n' "$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n')" \
 hash="$(sed -n 's/^password //p' "$work/settings")"
 psk="$(base64 -d <<<"$(sed -n 's/^wifi [^ ]* //p' "$work/settings")" 2>/dev/null | sed -n 's/^PreSharedKey=//p')"
 [ -n "$hash" ] && [ -n "$psk" ] || fail "The settings have no password hash or Wi-Fi key."
+grep -qx 'screen-off-minutes 7' "$work/settings" || fail "The settings do not say when the screen turns off."
 "$muxtra" image settings --manifest "$work/project" --image "$image" --out "$work/disk.img" >/dev/null
 
 start() {
@@ -139,6 +144,11 @@ grep -q "Boot partition: read-only" "$work/locks.txt" || fail "The boot partitio
 grep -q "SSH settings: unchangeable" "$work/locks.txt" || fail "The SSH settings are not locked."
 vm 'sudo -n lsattr -d /etc/muxtra/locked' | grep -q '^[^ ]*i' || fail "The lock list can be changed."
 
+say "The screen turns off when the settings say"
+[ "$(vm 'cat /etc/muxtra/screen-off-minutes')" = 7 ] || fail "The screen-off time is not the one from the settings."
+[ "$(vm 'cat /sys/module/kernel/parameters/consoleblank')" = 420 ] \
+  || fail "The screen should turn off after 7 minutes (420 s) with no typing, but Linux says $(vm 'cat /sys/module/kernel/parameters/consoleblank') s."
+
 say "The settings are wiped"
 vm "sudo -n test ! -e /boot/efi/muxtra/setup/settings" || fail "The settings file is still on the boot partition."
 vm "sudo -n test ! -e /etc/muxtra/setup/settings" || fail "A settings file is still in /etc/muxtra/setup."
@@ -176,6 +186,9 @@ wait_ssh "$wait_s" || fail "The second start did not come up."
 [ "$(vm hostname)" = "$name" ] || fail "The name changed on the second start."
 vm 'systemctl show -p ActiveState --value muxtra-setup.service' | grep -qx inactive \
   || fail "The first-start setup ran again."
+vm 'systemctl is-system-running --wait >/dev/null 2>&1 || true'
+[ "$(vm 'cat /sys/module/kernel/parameters/consoleblank')" = 420 ] \
+  || fail "The screen-off time did not last to the second start."
 stop
 
 say "muxtra check"
@@ -183,5 +196,6 @@ say "muxtra check"
 cat "$work/check.json"
 grep -q '"ok": true' "$work/check.json" || fail "muxtra check did not pass."
 grep -q '"name": "First start"' "$work/check.json" || fail "muxtra check has no First start row."
+grep -q '"detail": "turns off after 7 min without typing"' "$work/check.json" || fail "muxtra check does not say when the screen turns off."
 
 say "The first start works"

@@ -18,7 +18,11 @@
 #      muxtra.toml still let you in after an agent breaks the usual SSH
 #      setup, a restart turns a disabled SSH server back on, getting around
 #      the lock is seen, and an approved unlock lets them change,
-#   8. updates still work while locked, with an approval, and not without.
+#   8. updates still work while locked, with an approval, and not without,
+#   9. when the screen turns off is not locked: it is what the image asks
+#      for (10 minutes with no typing, unless its muxtra.toml says
+#      otherwise) from the first start and after an update, and root can
+#      change it (to never, here) while everything else stays locked.
 #
 #   [MUXTRA_TEST_KEY=~/.ssh/key] scripts/test-locks.sh path/to/build/<name>.img [ssh user]
 #
@@ -130,6 +134,17 @@ initrd_sha() { vm 'sudo -n sha256sum /boot/efi/muxtra-a/initrd' | cut -c1-64; }
 entry_has_test_word() { grep -q 'muxtra\.locktest' <<<"$(vm 'sudo -n cat /boot/efi/loader/entries/muxtra-a.conf')"; }
 held_kernels() { vm 'apt-mark showhold' | grep -c '^linux-image-' || true; }
 
+# Seconds with no typing before the screen turns off (0: never), as the
+# running Linux has it.
+screen_off() { vm 'cat /sys/module/kernel/parameters/consoleblank'; }
+# The same, as the image asks for it: its minutes, or the usual 10.
+screen_asked() {
+  local minutes
+  minutes="$(vm 'cat /etc/muxtra/screen-off-minutes 2>/dev/null || echo 10')"
+  [[ "$minutes" =~ ^([0-9]|[1-5][0-9]|60)$ ]] || fail "The image's screen-off time is \"$minutes\", not 0 to 60 minutes."
+  echo $((minutes * 60))
+}
+
 # approval ACTION [KEY]: a one-time approval for the virtual Mac, signed the
 # way `muxtra update` and `muxtra unlock` sign one.
 approval() {
@@ -152,6 +167,9 @@ expect_held
 grep -qx ro <<<"$(vm 'findmnt -no OPTIONS /boot/efi' | tr ',' '\n')" || fail "/boot/efi is not mounted read-only."
 [ "$(held_kernels)" -ge 1 ] || fail "The kernel packages are not held."
 [ "$(vm 'systemctl is-system-running')" = running ] || { vm 'systemctl --failed --no-legend'; fail "Something failed to start."; }
+asked="$(screen_asked)"
+echo "The screen turns off after $asked s with no typing (0: never)."
+[ "$(screen_off)" = "$asked" ] || fail "The screen should turn off after $asked s with no typing, but Linux says $(screen_off) s."
 
 say "2. Root cannot change them with the usual tools"
 before="$(initrd_sha)"
@@ -313,6 +331,27 @@ status="$(vm 'sudo -n muxtra-slot status')"
 echo "$status"
 grep -q '^Running slot B\.$' <<<"$status" || fail "The update did not start."
 facts
+expect_held
+
+say "9. When the screen turns off is not locked"
+# Slot B is the update: it brings its own time with it.
+[ "$(screen_asked)" = "$asked" ] || fail "The update asks for another screen-off time than the image it was made from."
+[ "$(screen_off)" = "$asked" ] || fail "After the update the screen should turn off after $asked s, but Linux says $(screen_off) s."
+# It is set by the running system, never on the kernel command line.
+case " $(vm 'cat /proc/cmdline') " in
+  *" consoleblank="*|*" video="*) fail "The kernel command line sets the screen: $(vm 'cat /proc/cmdline')" ;;
+esac
+vm 'echo 0 | sudo -n tee /etc/muxtra/screen-off-minutes >/dev/null && sudo -n systemctl restart muxtra-screen-off.service' \
+  || fail "Root could not change when the screen turns off."
+[ "$(screen_off)" = 0 ] || fail "With 0 minutes the screen should stay on, but Linux says $(screen_off) s."
+expect_held
+restart
+[ "$(screen_off)" = 0 ] || fail "After a restart with 0 minutes the screen should stay on, but Linux says $(screen_off) s."
+vm 'echo 61 | sudo -n tee /etc/muxtra/screen-off-minutes >/dev/null && sudo -n systemctl restart muxtra-screen-off.service' \
+  || fail "A screen-off time that cannot be made the service fail."
+[ "$(screen_off)" = 600 ] || fail "A screen-off time that cannot be should mean the usual 600 s, but Linux says $(screen_off) s."
+vm 'sudo -n rm /etc/muxtra/screen-off-minutes && sudo -n systemctl restart muxtra-screen-off.service'
+[ "$(screen_off)" = 600 ] || fail "Without the file the screen should turn off after 600 s, but Linux says $(screen_off) s."
 expect_held
 
 say "Locks hold, unlock and come back as they should"
