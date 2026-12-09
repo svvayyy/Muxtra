@@ -110,6 +110,9 @@ started=$SECONDS
 start
 wait_ssh "$wait_s" || fail "Could not sign in as $user with the key from the settings."
 echo "Signed in after $((SECONDS - started)) s."
+# Let the start finish: Muxtra's own writes open the boot partition for a
+# moment (the first start takes the locked files' fingerprint).
+vm 'systemctl is-system-running --wait >/dev/null 2>&1 || true'
 
 say "Name, user, keys, password"
 [ "$(vm hostname)" = "$name" ] || fail "The machine name is $(vm hostname), not $name."

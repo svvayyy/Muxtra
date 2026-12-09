@@ -364,9 +364,9 @@ step_wifi() {
 ACTION=="add", SUBSYSTEM=="net", KERNEL=="wl*", RUN+="/usr/sbin/iw dev %k set power_save $power"
 EOF
   if [ "$WIFI_ON" = yes ]; then
-    systemctl enable iwd >/dev/null 2>&1
+    systemctl --no-reload enable iwd >/dev/null 2>&1
   else
-    systemctl disable iwd >/dev/null 2>&1 || true
+    systemctl --no-reload disable iwd >/dev/null 2>&1 || true
     rm -f /etc/systemd/network/25-wireless.network
   fi
 }
@@ -386,12 +386,12 @@ step_services() {
   local unit
   # What the image starts that the settings leave out is turned off.
   for unit in tailscaled mosh; do
-    case " ${START[*]} " in *" $unit "*) ;; *) systemctl disable "$unit" >/dev/null 2>&1 || true ;; esac
+    case " ${START[*]} " in *" $unit "*) ;; *) systemctl --no-reload disable "$unit" >/dev/null 2>&1 || true ;; esac
   done
   if [ "$SSH" = no ]; then
     # Written down, so health checks and updates know it is on purpose.
     : >/etc/muxtra/ssh-off
-    systemctl disable ssh.service >/dev/null 2>&1 || true
+    systemctl --no-reload disable ssh.service >/dev/null 2>&1 || true
   else
     rm -f /etc/muxtra/ssh-off
   fi
@@ -402,12 +402,12 @@ step_services() {
       echo "$unit" >>"$STATE/later-units"
       continue
     fi
-    systemctl enable "$unit" >/dev/null 2>&1 || { echo "There is no service called $unit." >&2; return 1; }
+    systemctl --no-reload enable "$unit" >/dev/null 2>&1 || { echo "There is no service called $unit." >&2; return 1; }
   done
   if [ "$BLUETOOTH" = yes ]; then
-    systemctl enable bluetooth.service >/dev/null 2>&1
+    systemctl --no-reload enable bluetooth.service >/dev/null 2>&1
   else
-    systemctl disable bluetooth.service >/dev/null 2>&1 || true
+    systemctl --no-reload disable bluetooth.service >/dev/null 2>&1 || true
   fi
   return 0
 }
