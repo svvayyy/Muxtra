@@ -70,6 +70,10 @@ pub fn parse_size(text: &str) -> Result<u64, SizeError> {
 ///
 /// With `whole`, the script also writes the list of everything else on the
 /// drive for Muxtra's first start to erase (see `muxtra poof --whole-drive`).
+/// `kernel_args` are this model's kernel options for a ready-made image,
+/// added to its boot entry (checked with [`crate::setup::is_kernel_arg`]).
+///
+/// The same command runs the install on the Mac itself, under `bash -c`.
 pub fn remote_command(
     model: &str,
     bytes: u64,
@@ -77,17 +81,24 @@ pub fn remote_command(
     home: u64,
     password: bool,
     whole: bool,
+    kernel_args: &[String],
 ) -> String {
     let sudo = if password {
         "sudo -k -S -p ''"
     } else {
         "sudo -n"
     };
+    let args: Vec<&str> = kernel_args
+        .iter()
+        .map(String::as_str)
+        .filter(|a| crate::setup::is_kernel_arg(a))
+        .collect();
     format!(
-        "f=$(mktemp /tmp/muxtra-install.XXXXXX) && echo {} | base64 -D > \"$f\" && {sudo} /bin/bash \"$f\" {} {bytes} {root} {home}{}; rc=$?; rm -f \"$f\"; exit $rc",
+        "f=$(mktemp /tmp/muxtra-install.XXXXXX) && echo {} | base64 -D > \"$f\" && {sudo} /bin/bash \"$f\" {} {bytes} {root} {home} {} {}; rc=$?; rm -f \"$f\"; exit $rc",
         crate::base64(SCRIPT.as_bytes()),
         crate::quote(model),
-        if whole { " whole" } else { "" }
+        if whole { "whole" } else { "next" },
+        crate::quote(&args.join(" "))
     )
 }
 
@@ -123,6 +134,7 @@ pub const MIN_MACOS: u32 = 12;
 /// Shell for SSH, run as the person (no sudo needed): what the CLI checks
 /// before it builds or changes anything. One `key=value` per line.
 pub const PRECHECK: &str = r#"echo "model=$(sysctl -n hw.model)"
+echo "arm64=$(sysctl -n hw.optional.arm64 2>/dev/null)"
 echo "macos=$(sw_vers -productVersion)"
 if sudo -n true 2>/dev/null; then echo sudo=nopass; else echo sudo=pass; fi
 if diskutil list | grep -q 4F68BCE3-E8CD-4DB1-96E7-FBCAF984B709; then echo installed=yes; else echo installed=no; fi
@@ -191,6 +203,8 @@ pub struct MacFacts {
     pub model: String,
     pub macos: String,
     pub sudo_needs_password: bool,
+    /// A Mac with Apple silicon, which Muxtra does not run on yet.
+    pub apple_silicon: bool,
     pub installed: bool,
     pub filevault: FileVault,
     pub t2: bool,
@@ -214,6 +228,7 @@ impl MacFacts {
             model: get("model"),
             macos: get("macos"),
             sudo_needs_password: get("sudo") != "nopass",
+            apple_silicon: get("arm64") == "1",
             installed: get("installed") == "yes",
             filevault: FileVault::parse(&get("filevault")),
             t2: get("t2") == "yes",
@@ -254,6 +269,11 @@ pub fn review(
     bytes: u64,
     secure_boot_off: bool,
 ) -> Result<Vec<String>, String> {
+    if facts.apple_silicon {
+        return Err(format!(
+            "{host} has Apple silicon. Muxtra runs on Intel Macs only for now."
+        ));
+    }
     if facts.model != model {
         return Err(format!(
             "{host} is a {}, but muxtra.toml is for a {model}. Change mac = \"{}\" in muxtra.toml and run again.",
@@ -420,17 +440,34 @@ mod tests {
             1 << 30,
             false,
             false,
+            &[],
         );
         assert!(cmd.contains("base64 -D"));
         assert!(cmd.contains(&crate::base64(SCRIPT.as_bytes())));
         assert!(cmd.contains("sudo -n /bin/bash"));
-        assert!(cmd.contains("'MacBookPro13,3' 64000000000 4294967296 1073741824"));
+        assert!(cmd.contains("'MacBookPro13,3' 64000000000 4294967296 1073741824 next ''"));
         assert!(cmd.ends_with("exit $rc"));
-        let cmd = remote_command("MacBookPro13,3", 64_000_000_000, 1, 1, true, false);
+        let cmd = remote_command("MacBookPro13,3", 64_000_000_000, 1, 1, true, false, &[]);
         assert!(cmd.contains("sudo -k -S -p ''"));
-        assert!(cmd.contains("64000000000 1 1; rc=$?"));
-        let cmd = remote_command("MacBookPro13,3", 16_000_000_000, 1, 1, false, true);
-        assert!(cmd.contains("16000000000 1 1 whole; rc=$?"));
+        assert!(cmd.contains("64000000000 1 1 next ''; rc=$?"));
+        let cmd = remote_command("MacBookPro13,3", 16_000_000_000, 1, 1, false, true, &[]);
+        assert!(cmd.contains("16000000000 1 1 whole ''; rc=$?"));
+        // A ready-made image gets this model's kernel options; anything
+        // that is not a plain option is dropped.
+        let cmd = remote_command(
+            "MacBookPro16,1",
+            16_000_000_000,
+            1,
+            1,
+            false,
+            false,
+            &[
+                "module_blacklist=intel_lpss_pci,intel_lpss_acpi".into(),
+                "x;reboot".into(),
+                "video=eDP-1:1440x900".into(),
+            ],
+        );
+        assert!(cmd.contains("1 1 next 'module_blacklist=intel_lpss_pci,intel_lpss_acpi'; rc=$?"));
     }
 
     fn silo() -> MacFacts {
@@ -480,6 +517,25 @@ mod tests {
             f.macos = v.to_string();
             assert!(check(&f, DEFAULT_BYTES, false).is_ok(), "{v}");
         }
+    }
+
+    #[test]
+    fn apple_silicon_is_refused() {
+        let mut f = silo();
+        f.apple_silicon = true;
+        assert!(
+            check(&f, DEFAULT_BYTES, false)
+                .unwrap_err()
+                .contains("Apple silicon")
+        );
+        assert!(!silo().apple_silicon);
+        assert!(
+            MacFacts::parse(
+                "arm64=1
+"
+            )
+            .apple_silicon
+        );
     }
 
     #[test]

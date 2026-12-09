@@ -80,6 +80,27 @@ pub struct NewArgs {
     force: bool,
 }
 
+impl NewArgs {
+    /// The defaults for the Mac this runs on (`muxtra poof` on the Mac
+    /// itself, when there is no muxtra.toml yet): asks what `muxtra new`
+    /// asks when someone is at the keyboard.
+    pub fn here(dir: PathBuf, yes: bool) -> NewArgs {
+        NewArgs {
+            dir,
+            starter: Starter::Agent,
+            name: None,
+            mac: None,
+            no_password: false,
+            password_stdin: false,
+            wifi_ssid: None,
+            wifi_password_stdin: false,
+            no_wifi: false,
+            yes,
+            force: false,
+        }
+    }
+}
+
 /// The Mac this command is running on.
 struct ThisMac {
     model: String,

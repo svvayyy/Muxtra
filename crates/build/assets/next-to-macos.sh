@@ -1,9 +1,10 @@
 #!/bin/bash
-# Muxtra next to macOS. Runs as root on a Mac running macOS, sent over SSH
-# by `muxtra poof --host <mac> --next-to-macos`. Uses only what every Mac
+# Muxtra next to macOS. Runs as root on a Mac running macOS: sent over SSH
+# by `muxtra poof --host <mac> --next-to-macos`, or run by
+# `muxtra poof --next-to-macos` on the Mac itself. Uses only what every Mac
 # has: bash, diskutil, plutil, newfs_msdos, hdiutil and Perl.
 #
-#   next-to-macos.sh MODEL BYTES ROOT_BYTES HOME_BYTES [whole]
+#   next-to-macos.sh MODEL BYTES ROOT_BYTES HOME_BYTES [next|whole] [KERNEL_ARGS]
 #
 # MODEL is the Mac model the image was built for; BYTES is how much of the
 # drive Muxtra gets; ROOT_BYTES and HOME_BYTES are the sizes of the image's
@@ -18,6 +19,12 @@
 # partition, anything else) once it is the startup disk. macOS cannot erase
 # the drive it runs from, so that part happens on Muxtra.
 #
+# KERNEL_ARGS are this model's kernel options, for a ready-made image (one
+# image for a whole family of Macs); they go into the boot entry. A
+# ready-made image also gets its settings (inside the boot files that are
+# sent), and on T2 Macs Apple's Wi-Fi firmware from this Mac's macOS (sent
+# as the part "firmware"): its first start applies both, then wipes them.
+#
 # Lines starting with MUXTRA-STEP are progress for the CLI.
 
 set -euo pipefail
@@ -28,6 +35,7 @@ BYTES="$2"
 ROOT_BYTES="$3"
 HOME_BYTES="$4"
 MODE="${5:-next}"
+KERNEL_ARGS="${6:-}"
 ESP_TYPE=C12A7328-F81F-11D2-BA4B-00A0C93EC93B
 ROOT_TYPE=4F68BCE3-E8CD-4DB1-96E7-FBCAF984B709
 HOME_TYPE=933AC7E1-2EB4-4F13-B844-0E14E2AEF915
@@ -86,6 +94,7 @@ add_partition() {
 # ---------------------------------------------------------------------------
 step 1 "Checking this Mac"
 [ "$(uname)" = Darwin ] || die "This is not a Mac running macOS."
+[[ "$KERNEL_ARGS" =~ ^[A-Za-z0-9_.,=:+\ -]*$ ]] || die "The kernel options for this Mac are not plain options."
 # plutil's raw output (pval) first appeared in macOS 12.
 version="$(sw_vers -productVersion)"
 major="${version%%.*}"
@@ -166,11 +175,11 @@ dd if=/dev/zero of="/dev/r$root_b" bs=1048576 count=16 2>/dev/null
 # followed by that many bytes, then "E <sha256 of all D data>". "Q" ends it.
 # Parts: root, home (raw partitions) and esp (a FAT image, read as a file).
 step 3 "Receiving Muxtra"
-MUXTRA_ROOT="/dev/r$root_a" MUXTRA_HOME="/dev/r$home" MUXTRA_ESP="$work/esp.img" \
+MUXTRA_ROOT="/dev/r$root_a" MUXTRA_HOME="/dev/r$home" MUXTRA_ESP="$work/esp.img" MUXTRA_FIRMWARE="$work/firmware.tar" \
   MUXTRA_BLOCK="$block" /usr/bin/perl -e '
 use strict; use warnings; use Fcntl; use Digest::SHA;
 binmode STDIN;
-my %target = (root => $ENV{MUXTRA_ROOT}, home => $ENV{MUXTRA_HOME}, esp => $ENV{MUXTRA_ESP});
+my %target = (root => $ENV{MUXTRA_ROOT}, home => $ENV{MUXTRA_HOME}, esp => $ENV{MUXTRA_ESP}, firmware => $ENV{MUXTRA_FIRMWARE});
 my $block = $ENV{MUXTRA_BLOCK} || 512;
 sub line { my $l = ""; my $c; while (sysread(STDIN, $c, 1)) { last if $c eq "\n"; $l .= $c } return $l }
 sub readn { my ($n) = @_; my $buf = ""; while (length($buf) < $n) { my $got = sysread(STDIN, $buf, $n - length($buf), length($buf)); die "The connection ended in the middle of the system.\n" unless $got } return $buf }
@@ -236,6 +245,12 @@ out="$(mount -t msdos -o rdonly "$image_dev" "$work/src" 2>&1)" || die "Could no
 # -X: no macOS extended attributes, which FAT cannot hold.
 out="$(cp -RX "$work/src/." "$work/esp/" 2>&1)" || die "Could not copy the boot files: $out"
 rm -f "$work/esp/loader/random-seed"
+# Apple's Wi-Fi firmware from this Mac's macOS, for a ready-made image's
+# first start. Never part of an image.
+if [ -s "$work/firmware.tar" ]; then
+  mkdir -p "$work/esp/muxtra/setup"
+  cp -X "$work/firmware.tar" "$work/esp/muxtra/setup/firmware.tar" || die "Could not copy Apple's Wi-Fi firmware."
+fi
 # Muxtra's first start makes it the startup disk (see muxtra-startup-disk).
 mkdir -p "$work/esp/muxtra" && touch "$work/esp/muxtra/make-startup-disk"
 if [ "$MODE" = whole ]; then
@@ -246,7 +261,7 @@ if [ "$MODE" = whole ]; then
 fi
 for entry in "$work"/esp/loader/entries/muxtra-*.conf; do
   [ -e "$entry" ] || die "The boot files have no Muxtra entry."
-  MUXTRA_NAMES="$names" /usr/bin/perl -pi -e 's/^(options .*)$/$1 muxtra.name=$ENV{MUXTRA_NAMES}/' "$entry"
+  MUXTRA_NAMES="$names${KERNEL_ARGS:+ $KERNEL_ARGS}" /usr/bin/perl -pi -e 's/^(options .*)$/$1 muxtra.name=$ENV{MUXTRA_NAMES}/' "$entry"
 done
 [ -s "$work/esp/EFI/BOOT/BOOTX64.EFI" ] || die "The boot files have no bootloader."
 sync

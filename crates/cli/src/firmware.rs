@@ -123,6 +123,25 @@ pub fn packed(dir: &Path) -> Result<Option<Vec<u8>>, Failure> {
     Ok(Some(apple_firmware::archive(&linux)))
 }
 
+/// Apple's Wi-Fi firmware straight from a Mac's macOS (this Mac with
+/// None), renamed for Linux and packed, for a ready-made image's first
+/// start. Nothing is kept on disk here. None when that Mac has none for a
+/// T2 chip.
+pub fn packed_from(host: Option<&str>) -> Result<Option<Vec<u8>>, Failure> {
+    let dir = std::env::temp_dir().join(format!("muxtra-firmware-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir)?;
+    let copied = match host {
+        Some(host) => copy_over_ssh(host, &dir),
+        None if Path::new(MACOS_WIFI).is_dir() => copy_local(Path::new(MACOS_WIFI), &dir),
+        None => Ok(()),
+    };
+    let found = copied.and_then(|_| read(&dir));
+    let _ = fs::remove_dir_all(&dir);
+    let linux = apple_firmware::linux_files(&found?).map_err(Failure)?;
+    Ok((!linux.is_empty()).then(|| apple_firmware::archive(&linux)))
+}
+
 /// Every file one folder deep, as (folder/name, contents).
 fn read(wifi: &Path) -> Result<Vec<(String, Vec<u8>)>, Failure> {
     let mut out = Vec::new();

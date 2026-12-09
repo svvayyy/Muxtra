@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 #[derive(Args)]
-#[command(group(ArgGroup::new("over_network").args(["next_to_macos", "whole_drive"])))]
+#[command(group(ArgGroup::new("on_a_mac").args(["next_to_macos", "whole_drive"])))]
 pub struct PoofArgs {
     #[command(flatten)]
     manifest: ManifestArgs,
@@ -29,25 +29,37 @@ pub struct PoofArgs {
     /// Do not add the Mac to ~/.ssh/config
     #[arg(long)]
     no_ssh_config: bool,
-    /// A Mac running macOS to put Muxtra on over the network, like a name
-    /// from ~/.ssh/config or user@address (with --next-to-macos or --whole-drive)
-    #[arg(long, requires = "over_network", conflicts_with = "disk")]
+    /// Another Mac running macOS to put Muxtra on over the network, like a
+    /// name from ~/.ssh/config or user@address (with --next-to-macos or
+    /// --whole-drive). Leave out on the Mac itself
+    #[arg(long, requires = "on_a_mac", conflicts_with = "disk")]
     host: Option<String>,
-    /// Put Muxtra next to macOS on that Mac's own drive. macOS keeps its files
-    #[arg(long, requires = "host")]
+    /// Put Muxtra next to macOS on this Mac's own drive (or --host's).
+    /// macOS keeps its files. On the Mac itself, nothing is built: it
+    /// installs the ready-made image for this version
+    #[arg(long, conflicts_with = "disk")]
     next_to_macos: bool,
-    /// Give Muxtra that Mac's whole drive: installs next to macOS, then
-    /// Muxtra's first start ERASES macOS and everything else on the drive
-    #[arg(long, requires = "host", conflicts_with = "next_to_macos")]
+    /// Give Muxtra this Mac's whole drive (or --host's): installs next to
+    /// macOS, then Muxtra's first start ERASES macOS and everything else
+    /// on the drive
+    #[arg(long, conflicts_with_all = ["next_to_macos", "disk"])]
     whole_drive: bool,
     /// How much of the drive Muxtra gets next to macOS, like 64g (the
     /// default; 16g with --whole-drive, which grows later)
-    #[arg(long, requires = "host")]
+    #[arg(long, requires = "on_a_mac")]
     size: Option<String>,
     /// On a Mac with a T2 chip: you turned Secure Boot off in Startup
     /// Security Utility (Recovery), so the Mac can start Muxtra
-    #[arg(long, requires = "host")]
+    #[arg(long, requires = "on_a_mac")]
     secure_boot_off: bool,
+    /// Install this image instead of the download (or, with --host, the
+    /// build): a ready-made image (.img or .img.zst) or one from `muxtra build`
+    #[arg(long, requires = "on_a_mac", conflicts_with = "ready_made")]
+    image: Option<PathBuf>,
+    /// With --host: send the ready-made image for this version instead of
+    /// building one (on the Mac itself, that is the default)
+    #[arg(long, requires = "host")]
+    ready_made: bool,
 }
 
 #[derive(Args)]
@@ -79,16 +91,18 @@ pub struct Drive {
 }
 
 pub fn run(args: PoofArgs) -> Result<(), Failure> {
-    if let Some(host) = &args.host {
+    if args.host.is_some() || args.next_to_macos || args.whole_drive {
         return crate::next_to_macos::run(
             &args.manifest.manifest,
             crate::next_to_macos::Options {
-                host,
+                host: args.host.as_deref(),
                 size: args.size.as_deref(),
                 yes: args.yes,
                 no_ssh_config: args.no_ssh_config,
                 secure_boot_off: args.secure_boot_off,
                 whole_drive: args.whole_drive,
+                image: args.image.as_deref(),
+                ready_made: args.ready_made,
             },
         );
     }
