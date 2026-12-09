@@ -192,6 +192,9 @@ pub struct Boot {
 pub enum Locked {
     Bootloader,
     Kernel,
+    /// The SSH server's settings and the keys from muxtra.toml, so nothing
+    /// on the Mac can lock you out of it.
+    Ssh,
 }
 
 impl Locked {
@@ -200,6 +203,16 @@ impl Locked {
         match self {
             Locked::Bootloader => "bootloader",
             Locked::Kernel => "kernel",
+            Locked::Ssh => "ssh",
+        }
+    }
+
+    /// What people call it, like "SSH settings".
+    pub fn name(self) -> &'static str {
+        match self {
+            Locked::Bootloader => "bootloader",
+            Locked::Kernel => "kernel",
+            Locked::Ssh => "SSH settings",
         }
     }
 }
@@ -347,6 +360,12 @@ impl Manifest {
                     ),
                 );
             }
+        }
+        if self.boot.locked.contains(&Locked::Ssh) && !ssh {
+            problem(
+                "boot.locked",
+                "locks \"ssh\", but \"ssh\" is not in modules.remote. Add it there or remove \"ssh\" here.".to_string(),
+            );
         }
         if self.hardware.wifi_power_save && !self.modules.network.contains(&Network::Wifi) {
             problem(
@@ -639,6 +658,28 @@ locked = ["bootloader", "kernel"]
         );
         let no_wifi = format!("{no_wifi}\n[hardware]\nwifi_power_save = true\n");
         assert_eq!(problems(&no_wifi), ["hardware.wifi_power_save"]);
+    }
+
+    #[test]
+    fn ssh_lock_needs_ssh() {
+        let locked = with(
+            "locked = [\"bootloader\", \"kernel\"]",
+            "locked = [\"bootloader\", \"kernel\", \"ssh\"]",
+        );
+        let m = Manifest::parse(&locked).unwrap();
+        assert!(m.boot.locked.contains(&Locked::Ssh));
+        assert_eq!(Locked::Ssh.id(), "ssh");
+        let without = locked
+            .replace(
+                "remote  = [\"ssh\", \"mosh\", \"tailscale\"]",
+                "remote  = [\"tailscale\"]",
+            )
+            .replace(
+                "start  = [\"sshd\", \"tailscaled\"]",
+                "start  = [\"tailscaled\"]",
+            )
+            .replace("ssh_keys = [\"auto\"]", "ssh_keys = []");
+        assert_eq!(problems(&without), ["boot.locked"]);
     }
 
     #[test]

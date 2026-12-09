@@ -21,7 +21,7 @@ tools   = []
 
 [boot]
 start  = ["sshd"]                  # background services started at boot
-locked = ["bootloader", "kernel"]  # agents cannot change these until you run `muxtra unlock`
+locked = ["bootloader", "kernel", "ssh"]  # agents cannot change these until you run `muxtra unlock`
 
 # [hardware]               # all off unless turned on
 # bluetooth = true

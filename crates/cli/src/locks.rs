@@ -1,5 +1,5 @@
-//! `muxtra unlock` and `muxtra lock`: the kernel and bootloader on a Mac
-//! running Muxtra are locked (`boot.locked`). Unlocking takes a yes from
+//! `muxtra unlock` and `muxtra lock`: the kernel, bootloader and SSH
+//! settings on a Mac running Muxtra are locked (`boot.locked`). Unlocking takes a yes from
 //! you, and an approval signed here with your SSH key, so an agent on the
 //! Mac cannot unlock them itself. They lock again with `muxtra lock`, at
 //! the next restart, or when the time runs out.
@@ -18,6 +18,8 @@ use std::process::{Command, Stdio};
 pub enum Part {
     Kernel,
     Bootloader,
+    /// The SSH server's settings and the keys from muxtra.toml
+    Ssh,
 }
 
 impl Part {
@@ -25,6 +27,7 @@ impl Part {
         match self {
             Part::Kernel => Locked::Kernel,
             Part::Bootloader => Locked::Bootloader,
+            Part::Ssh => Locked::Ssh,
         }
     }
 }
@@ -33,7 +36,7 @@ impl Part {
 pub struct UnlockArgs {
     #[command(flatten)]
     manifest: ManifestArgs,
-    /// What to unlock: kernel, bootloader, or both
+    /// What to unlock: kernel, bootloader, ssh, or more than one
     #[arg(required = true, value_enum)]
     parts: Vec<Part>,
     /// Where to reach the Mac, like an IP address (default: <name>.local)
@@ -123,6 +126,16 @@ pub fn approve(mac: &Mac, action: &str, required: bool) -> Result<Option<String>
     }
 }
 
+/// "the SSH settings" -> "The SSH settings are", "the kernel" -> "The kernel is".
+fn capitalized(words: &str) -> String {
+    let verb = if words.ends_with('s') { "are" } else { "is" };
+    let mut c = words.chars();
+    match c.next() {
+        Some(first) => format!("{}{} {verb}", first.to_uppercase(), c.as_str()),
+        None => String::new(),
+    }
+}
+
 fn old_system(name: &str) -> Failure {
     Failure(format!(
         "{name} runs a Muxtra from before locks existed, so nothing there is locked yet. `muxtra update` brings them."
@@ -145,8 +158,8 @@ pub fn run_unlock(args: UnlockArgs) -> Result<(), Failure> {
         let l = p.locked();
         if !manifest.boot.locked.contains(&l) {
             return Err(Failure(format!(
-                "The {} is not locked in muxtra.toml, so there is nothing to unlock.",
-                l.id()
+                "{} not locked in muxtra.toml, so there is nothing to unlock.",
+                capitalized(&locks::words(&[l]))
             )));
         }
         if !parts.contains(&l) {
@@ -158,8 +171,13 @@ pub fn run_unlock(args: UnlockArgs) -> Result<(), Failure> {
     say(&o.paint(
         Role::Dim,
         &format!(
-            "Unlocking {what} on {name} lets anything there with sudo, AI agents included, change it, until you run `muxtra lock`, the Mac restarts, or {} minutes pass. If it is changed into something that does not work, the Mac may not start, and going back to the other slot only covers updates.",
-            args.minutes
+            "Unlocking {what} on {name} lets anything there with sudo, AI agents included, change it, until you run `muxtra lock`, the Mac restarts, or {} minutes pass. {}",
+            args.minutes,
+            if parts.iter().all(|p| *p == Locked::Ssh) {
+                "If they are changed into something that does not work, you may not get back in over SSH, except at the Mac itself."
+            } else {
+                "If it is changed into something that does not work, the Mac may not start, and going back to the other slot only covers updates."
+            }
         ),
     ));
     if !args.yes {
@@ -241,7 +259,17 @@ pub fn run_lock(args: LockArgs) -> Result<(), Failure> {
         let message = if now.is_empty() {
             format!("Nothing is locked on {name} (muxtra.toml locks nothing).")
         } else {
-            format!("Locked on {name}: {}.", now.join(" and "))
+            format!(
+                "Locked on {name}: {}.",
+                now.iter()
+                    .map(|id| if id == "ssh" {
+                        "SSH settings"
+                    } else {
+                        id.as_str()
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
         };
         println!("{} {message}", out.paint(Role::Ok, "✓"));
     }

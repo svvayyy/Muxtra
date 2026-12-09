@@ -27,9 +27,20 @@
 # of the boot files (muxtra/locks.sha256 on the boot partition) shows
 # whether anything changed them another way.
 #
-# This keeps agents and accidents from changing the boot files with the
+# The ssh lock keeps anything on the Mac from locking the person out: the
+# SSH server reads only Muxtra's settings (/etc/muxtra/ssh/sshd_config,
+# started that way by a drop-in for ssh.service), the keys from
+# muxtra.toml always work (/etc/muxtra/ssh/authorized_keys/<user>), and
+# those files are immutable (chattr +i) while it is locked. apt refuses to
+# remove the SSH server, and every start turns it back on if it was
+# disabled or masked. Their fingerprint is kept in the same record, per
+# slot. While anything is locked, the lock list and the approvers are
+# immutable too.
+#
+# This keeps agents and accidents from changing these files with the
 # usual tools. It is not a wall against root: root can remount the
-# partition or edit these files. That is what the fingerprint is for.
+# partition, clear the immutable flag, or edit these files. That is what
+# the fingerprint is for.
 #
 # Usage:
 #   muxtra-slot status
@@ -62,7 +73,11 @@ APPROVAL=/run/muxtra/approval
 RECORD=$ESP/muxtra/locks.sha256
 # Set by unlock: the next start (or lock) takes the boot files as they are.
 RELOCK_PENDING=$ESP/muxtra/relock-pending
-LOCK_MODULES=(bootloader kernel)
+LOCK_MODULES=(bootloader kernel ssh)
+# The locks the read-only boot partition keeps.
+ESP_MODULES=(bootloader kernel)
+SSH_DIR=/etc/muxtra/ssh
+SSH_UNIT_DIR=/etc/systemd/system/ssh.service.d
 
 # Run at exit, in order: put the boot partition back, unmount.
 AT_EXIT=()
@@ -123,9 +138,13 @@ is_unlocked() {
 }
 is_locked() { in_lock_list "$1" && ! is_unlocked "$1"; }
 # Whether anything on the boot partition is locked right now.
-any_locked() { local m; for m in "${LOCK_MODULES[@]}"; do is_locked "$m" && return 0; done; return 1; }
+any_locked() { local m; for m in "${ESP_MODULES[@]}"; do is_locked "$m" && return 0; done; return 1; }
+# Whether anything at all is locked right now.
+anything_locked() { local m; for m in "${LOCK_MODULES[@]}"; do is_locked "$m" && return 0; done; return 1; }
 locked_message() {
-  echo "The $1 is locked in muxtra.toml, so $2. To change it on purpose, run \`muxtra unlock $1\` on your own Mac first, or change it in muxtra.toml and run \`muxtra update\`."
+  local what="The $1 is"
+  [ "$1" = ssh ] && what="The SSH settings are"
+  echo "$what locked in muxtra.toml, so $2. To change it on purpose, run \`muxtra unlock $1\` on your own Mac first, or change it in muxtra.toml and run \`muxtra update\`."
 }
 
 esp_is_ro() { findmnt -no OPTIONS "$ESP" 2>/dev/null | tr ',' '\n' | grep -qx ro; }
@@ -178,25 +197,105 @@ boot_digest() {
         [ -f "muxtra-$s/$k" ] && echo "kernel $s $k $(sha256sum <"muxtra-$s/$k" | cut -c1-64)"
       done
     done
-    true
+    ssh_digest
   )
 }
 
-# Takes the boot files as they are now as the ones Muxtra put there.
+# The ssh lock's files on the running slot, one line each:
+#   ssh <slot> <sha256> <path>
+ssh_digest() {
+  in_lock_list ssh || return 0
+  local slot f
+  slot="$(slot_in /proc/cmdline)" || return 0
+  for f in "$SSH_DIR/sshd_config" "$SSH_DIR"/authorized_keys/* "$SSH_UNIT_DIR"/*; do
+    [ -f "$f" ] && echo "ssh $slot $(sha256sum <"$f" | cut -c1-64) $f"
+  done
+  true
+}
+
+# Whether word $1 is one of the rest.
+in_words() {
+  local word="$1" w
+  shift
+  for w in "$@"; do
+    if [ "$w" = "$word" ]; then return 0; fi
+  done
+  return 1
+}
+
+# Takes the files as they are now as the ones Muxtra put there.
+#   record_digest            everything
+#   record_digest MODULE...  only those modules; the rest stays as recorded
+# The other slot's SSH files are not here to look at, so their lines stay
+# as recorded (an update into that slot forgets them: forget_ssh_slot).
 record_digest() {
+  local slot line m s
+  slot="$(slot_in /proc/cmdline)" || slot=""
   esp_open
   install -d "$ESP/muxtra"
-  boot_digest >"$RECORD.new"
+  {
+    if [ -f "$RECORD" ]; then
+      while IFS= read -r line; do
+        m="${line%% *}"
+        read -r _ s _ <<<"$line"
+        if [ $# -gt 0 ] && ! in_words "$m" "$@"; then
+          echo "$line"
+        elif [ "$m" = ssh ] && [ "$s" != "$slot" ]; then
+          echo "$line"
+        fi
+      done <"$RECORD"
+    fi
+    boot_digest | while IFS= read -r line; do
+      if [ $# -eq 0 ] || in_words "${line%% *}" "$@"; then echo "$line"; fi
+    done
+  } >"$RECORD.new"
   sync -f "$RECORD.new"
   mv -f "$RECORD.new" "$RECORD"
-  rm -f "$RELOCK_PENDING"
+}
+
+# Drops the record's lines for a slot's SSH files (an update replaced them).
+forget_ssh_slot() {
+  [ -f "$RECORD" ] || return 0
+  esp_open
+  { grep -v "^ssh $1 " "$RECORD" || true; } >"$RECORD.new"
+  sync -f "$RECORD.new"
+  mv -f "$RECORD.new" "$RECORD"
+}
+
+# Modules unlocked since they were last recorded, one per line, on the
+# boot partition: their lock, or the next start, takes their files as they
+# are then. Only theirs: an unlock of one module never takes the others'.
+pending_add() {
+  local m
+  esp_open
+  install -d "$ESP/muxtra"
+  for m in "$@"; do
+    if ! grep -qx "$m" "$RELOCK_PENDING" 2>/dev/null; then echo "$m" >>"$RELOCK_PENDING"; fi
+  done
+}
+pending_remove() {
+  local m left=()
+  [ -f "$RELOCK_PENDING" ] || return 0
+  esp_open
+  while IFS= read -r m; do
+    if [ -n "$m" ] && ! in_words "$m" "$@"; then left+=("$m"); fi
+  done <"$RELOCK_PENDING"
+  if [ ${#left[@]} -gt 0 ]; then
+    printf '%s\n' "${left[@]}" >"$RELOCK_PENDING"
+  else
+    rm -f "$RELOCK_PENDING"
+  fi
 }
 
 # What changed since the record, for one module, in plain words.
 changed_parts() {
-  local module="$1" line
+  local module="$1" prefix="$1 " slot
   [ -f "$RECORD" ] || return 0
-  { diff <(grep "^$module " "$RECORD") <(boot_digest | grep "^$module ") || true; } \
+  if [ "$module" = ssh ]; then
+    slot="$(slot_in /proc/cmdline)" || slot=x
+    prefix="ssh $slot "
+  fi
+  { diff <(grep "^$prefix" "$RECORD") <(boot_digest | grep "^$prefix") || true; } \
     | sed -n 's/^[<>] //p' | while read -r _ a b c; do
       case "$module $a $b" in
         "kernel "[ab]" entry") echo "slot $(upper "$a")'s boot entry" ;;
@@ -205,6 +304,80 @@ changed_parts() {
         *) echo "$c" ;;
       esac
     done | sort -u | paste -sd ',' - | sed 's/,/, /g'
+}
+
+# On the first start of a slot whose SSH files are not recorded yet (a new
+# update, or the first start with the ssh lock), take them as they are.
+record_ssh_for_this_slot() {
+  local slot
+  in_lock_list ssh && [ -f "$RECORD" ] || return 0
+  slot="$(slot_in /proc/cmdline)" || return 0
+  grep -q "^ssh $slot " "$RECORD" && return 0
+  record_digest ssh
+  echo "Took this slot's SSH settings as they are now."
+}
+
+# What the ssh lock keeps unchangeable, files before their folders:
+# Muxtra's SSH server settings, the keys from muxtra.toml, and how the SSH
+# server starts.
+ssh_lock_paths() {
+  local p
+  for p in "$SSH_DIR/sshd_config" "$SSH_DIR"/authorized_keys/* "$SSH_DIR/authorized_keys" "$SSH_DIR" \
+           "$SSH_UNIT_DIR"/* "$SSH_UNIT_DIR"; do
+    [ -e "$p" ] && echo "$p"
+  done
+  true
+}
+# Whether a path has the immutable flag (the first field of lsattr; the
+# path itself may well contain an "i").
+is_immutable() {
+  local flags
+  flags="$(lsattr -d "$1" 2>/dev/null)" || return 1
+  flags="${flags%% *}"
+  [[ "$flags" == *i* ]]
+}
+# set_immutable +|- PATH...: chattr +i or -i.
+set_immutable() {
+  local how="$1"
+  shift
+  [ $# -gt 0 ] || return 0
+  chattr "${how}i" "$@" || die "Could not change the immutable flag on $*."
+}
+ssh_lock_files() {
+  local paths
+  mapfile -t paths < <(ssh_lock_paths)
+  set_immutable "$1" "${paths[@]}"
+}
+# Whether every file the ssh lock keeps is immutable.
+ssh_held() {
+  local p n=0
+  while IFS= read -r p; do
+    is_immutable "$p" || return 1
+    n=$((n + 1))
+  done < <(ssh_lock_paths)
+  [ "$n" -gt 0 ]
+}
+# The lock list and the approvers stay as built while anything is locked:
+# changing either would undo every lock.
+lock_own_files() {
+  local f files=()
+  for f in "$LOCKED_LIST" "$APPROVERS"; do [ -f "$f" ] && files+=("$f"); done
+  set_immutable + "${files[@]}"
+}
+# At every start while SSH is locked: a disabled or masked SSH server is
+# turned back on, so a restart is a way back in.
+ssh_service_on() {
+  local fixed=0
+  if [ "$(systemctl is-enabled ssh.service 2>/dev/null)" = masked ]; then
+    systemctl unmask ssh.service >/dev/null 2>&1 && fixed=1
+  fi
+  if ! systemctl -q is-enabled ssh.service 2>/dev/null; then
+    systemctl enable ssh.service >/dev/null 2>&1 && fixed=1
+  fi
+  if [ "$fixed" = 1 ]; then
+    echo "The SSH server had been turned off. The SSH settings are locked in muxtra.toml, so it is on again." >&2
+    systemctl --no-block start ssh.service || true
+  fi
 }
 
 # Kernel packages stay as built while the kernel is locked: `apt upgrade`
@@ -255,17 +428,17 @@ read_modules() {
   local m
   for m in "$@"; do
     case "$m" in
-      bootloader|kernel) ;;
-      *) die "\"$m\" cannot be locked or unlocked. Use bootloader or kernel." ;;
+      bootloader|kernel|ssh) ;;
+      *) die "\"$m\" cannot be locked or unlocked. Use bootloader, kernel or ssh." ;;
     esac
   done
 }
 
 # muxtra-slot unlock: after an approval from the person's Mac, lets the
-# kernel and/or bootloader be changed here, until `lock`, a restart, or
-# --minutes (default 60) run out.
+# kernel, bootloader and/or SSH settings be changed here, until `lock`, a
+# restart, or --minutes (default 60) run out.
 cmd_unlock() {
-  local modules=() approval="" minutes=60 m until
+  local modules=() approval="" minutes=60 m until esp=0
   while [ $# -gt 0 ]; do
     case "$1" in
       --approval) approval="${2:-}"; shift 2 ;;
@@ -274,7 +447,7 @@ cmd_unlock() {
     esac
   done
   need_root unlock
-  [ ${#modules[@]} -gt 0 ] || die "Say what to unlock: bootloader, kernel, or both."
+  [ ${#modules[@]} -gt 0 ] || die "Say what to unlock: bootloader, kernel or ssh."
   read_modules "${modules[@]}"
   [[ "$minutes" =~ ^[0-9]+$ ]] && [ "$minutes" -ge 1 ] && [ "$minutes" -le 1440 ] \
     || die "--minutes takes a number from 1 to 1440."
@@ -283,21 +456,31 @@ cmd_unlock() {
   done
   verify_approval "unlock $(IFS=,; echo "${modules[*]}")" "$approval" \
     || not_approved "Unlocking" "unlock ${modules[*]}"
+  # Each module gets its own timer that locks it again, set before anything
+  # is unlocked: without one, nothing is unlocked.
+  for m in "${modules[@]}"; do
+    systemctl stop "muxtra-relock-$m.timer" >/dev/null 2>&1 || true
+    systemctl reset-failed "muxtra-relock-$m.timer" "muxtra-relock-$m.service" >/dev/null 2>&1 || true
+    systemd-run --quiet --unit="muxtra-relock-$m" --on-active="${minutes}min" --timer-property=AccuracySec=1s \
+      /usr/sbin/muxtra-slot lock "$m" >/dev/null 2>&1 \
+      || die "Could not set the timer that locks the $m again, so nothing was unlocked."
+  done
   esp_open
   until=$(( $(date +%s) + minutes * 60 ))
   install -d -m 0755 "$UNLOCKED"
   for m in "${modules[@]}"; do
     echo "$until" >"$UNLOCKED/$m"
-    [ "$m" = kernel ] && hold_kernels unhold
+    case "$m" in
+      kernel) hold_kernels unhold; esp=1 ;;
+      bootloader) esp=1 ;;
+      ssh) ssh_lock_files - ;;
+    esac
   done
-  install -d "$ESP/muxtra"
-  : >"$RELOCK_PENDING"
-  # Writable from now until the lock comes back.
-  AT_EXIT=()
+  pending_add "${modules[@]}"
+  # The boot partition stays writable from now until the lock comes back
+  # (only the SSH settings: it closes again as usual).
+  if [ "$esp" = 1 ] || is_unlocked kernel || is_unlocked bootloader; then AT_EXIT=(); fi
   sync -f "$ESP"
-  systemctl stop muxtra-relock.timer >/dev/null 2>&1 || true
-  systemd-run --quiet --unit=muxtra-relock --on-active="${minutes}min" --timer-property=AccuracySec=1s \
-    /usr/sbin/muxtra-slot lock >/dev/null 2>&1 || true
   echo "Unlocked: ${modules[*]}, for $minutes minutes or until the next restart, whichever comes first. \`muxtra lock\` locks it again sooner."
 }
 
@@ -305,17 +488,26 @@ cmd_unlock() {
 # and takes the boot files as they are now.
 cmd_lock() {
   need_root lock
-  local modules=("$@") m
+  local modules=("$@") m was=()
   [ ${#modules[@]} -gt 0 ] || modules=("${LOCK_MODULES[@]}")
   read_modules "${modules[@]}"
   esp_open
   for m in "${modules[@]}"; do
+    if [ -e "$UNLOCKED/$m" ] || grep -qx "$m" "$RELOCK_PENDING" 2>/dev/null; then was+=("$m"); fi
     rm -f "$UNLOCKED/$m"
+    systemctl stop "muxtra-relock-$m.timer" >/dev/null 2>&1 || true
     is_locked kernel && [ "$m" = kernel ] && hold_kernels hold
   done
-  any_locked && record_digest
-  if ! is_unlocked bootloader && ! is_unlocked kernel; then
-    systemctl stop muxtra-relock.timer >/dev/null 2>&1 || true
+  if is_locked ssh; then
+    ssh_lock_files +
+    /usr/sbin/sshd -t -f "$SSH_DIR/sshd_config" >/dev/null 2>&1 \
+      || echo "Careful: the SSH server's own check fails on the locked SSH settings ($SSH_DIR/sshd_config). The running SSH server keeps working, but it may not start after a restart. Unlock them and fix that first." >&2
+  fi
+  # Only what was unlocked is taken as it is now; anything else that
+  # changed stays visible.
+  if [ ${#was[@]} -gt 0 ] && anything_locked; then
+    record_digest "${was[@]}"
+    pending_remove "${was[@]}"
   fi
   if any_locked && ! esp_is_ro; then
     sync -f "$ESP"
@@ -347,6 +539,11 @@ cmd_locks() {
     fi
   done
   esp_is_ro && esp=ro
+  local ssh=""
+  if in_lock_list ssh; then
+    ssh=open
+    ssh_held && ssh=held
+  fi
   if [ "${1:-}" = --facts ]; then
     printf 'lock-list\t%s\n' "$(IFS=,; echo "${list[*]}")"
     printf 'lock-unlocked\t%s\n' "$(IFS=,; echo "${unlocked[*]}")"
@@ -354,6 +551,7 @@ cmd_locks() {
     printf 'lock-record\t%s\n' "$([ -f "$RECORD" ] && echo yes || echo no)"
     printf 'lock-changed\t%s\n' "$(IFS=,; echo "${changed[*]}")"
     printf 'lock-changed-detail\t%s\n' "$(IFS=';'; echo "${detail[*]}")"
+    printf 'lock-ssh\t%s\n' "$ssh"
     return 0
   fi
   if [ ${#list[@]} -eq 0 ]; then
@@ -363,6 +561,7 @@ cmd_locks() {
   echo "Locked in muxtra.toml: ${list[*]}."
   [ ${#unlocked[@]} -gt 0 ] && echo "Unlocked on purpose: ${unlocked[*]}."
   echo "Boot partition: $([ "$esp" = ro ] && echo read-only || echo writable)."
+  [ -n "$ssh" ] && echo "SSH settings: $([ "$ssh" = held ] && echo unchangeable || echo changeable)."
   if [ ${#changed[@]} -gt 0 ]; then
     echo "Changed outside Muxtra: ${detail[*]}."
   elif [ -f "$RECORD" ]; then
@@ -375,12 +574,25 @@ cmd_locks() {
 # added to the boot entry) or after an unlock (a restart locks again).
 cmd_boot_locks() {
   need_root boot-locks
-  any_locked || return 0
+  anything_locked || return 0
+  lock_own_files
   is_locked kernel && hold_kernels hold
-  if [ ! -f "$RECORD" ] || [ -e "$RELOCK_PENDING" ]; then
-    record_digest
-    echo "Took the boot files as they are now."
+  if is_locked ssh; then
+    ssh_lock_files +
+    ssh_service_on
   fi
+  local pending=()
+  if [ ! -f "$RECORD" ]; then
+    record_digest
+    echo "Took the locked files as they are now."
+  elif [ -e "$RELOCK_PENDING" ]; then
+    # Unlocked before this restart: take what was unlocked as it is now.
+    mapfile -t pending < <(grep -x -E 'bootloader|kernel|ssh' "$RELOCK_PENDING" || true)
+    record_digest "${pending[@]}"
+    rm -f "$RELOCK_PENDING"
+    echo "Took the files of what was unlocked as they are now${pending[*]:+: ${pending[*]}}."
+  fi
+  record_ssh_for_this_slot
   local m d
   for m in "${LOCK_MODULES[@]}"; do
     is_locked "$m" || continue
@@ -413,6 +625,8 @@ cmd_apt_guard() {
         [ "$action" = "**CONFIGURE**" ] || { is_locked kernel && refused+=("kernel:$pkg"); } ;;
       systemd-boot|systemd-boot-efi|systemd-boot-tools)
         [ "$action" = "**REMOVE**" ] && is_locked bootloader && refused+=("bootloader:$pkg") ;;
+      openssh-server)
+        [ "$action" = "**REMOVE**" ] && is_locked ssh && refused+=("ssh:$pkg") ;;
     esac
   done
   [ ${#refused[@]} -eq 0 ] && return 0
@@ -545,8 +759,9 @@ cmd_install() {
     || die "muxtra-slot install needs --size and --sha256 for the update it reads."
   # An update brings its own kernel, so a locked kernel needs the person's
   # approval for exactly this update.
-  if is_locked kernel; then
-    verify_approval "install $sha" "$approval" || not_approved "An update while the kernel is locked" "update"
+  # Locked SSH settings too: an update brings its own.
+  if is_locked kernel || is_locked ssh; then
+    verify_approval "install $sha" "$approval" || not_approved "An update while the kernel or SSH settings are locked" "update"
   fi
   cur="$(running_slot)"
   new="$(other_slot "$cur")"
@@ -595,7 +810,11 @@ cmd_install() {
   write_entry "$UPDATE_MNT" "$new" "$version" "muxtra-$new+$TRIES.conf" muxtra-1
   rank_file="$(entry_file "$cur")"
   sed -i -E 's/^sort-key .*/sort-key muxtra-2/' "$rank_file"
-  any_locked && record_digest
+  if anything_locked; then
+    record_digest
+    # The new slot's SSH files are new: its first start takes them.
+    forget_ssh_slot "$new"
+  fi
   sync
   umount "$UPDATE_MNT"
   # The Mac may normally start another drive (Muxtra on a USB drive, macOS

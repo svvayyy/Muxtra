@@ -207,7 +207,16 @@ cat > "$TARGET/etc/fstab" <<'EOF'
 # x-systemd.growfs: home grows to fill whatever drive Muxtra lands on.
 /dev/muxtra/muxtra-home  /home      ext4  defaults,noatime,x-systemd.growfs  0 2
 EOF
-if [ ${#LOCKED[@]} -gt 0 ]; then
+# Whether a part on the boot partition is locked, and whether the SSH
+# settings are.
+locks_esp=0 locks_ssh=0
+for l in "${LOCKED[@]}"; do
+  case "$l" in
+    kernel|bootloader) locks_esp=1 ;;
+    ssh) locks_ssh=1 ;;
+  esac
+done
+if [ "$locks_esp" = 1 ]; then
   # A locked kernel or bootloader: the boot partition stays read-only, and
   # only muxtra-slot opens it, for its own writes (see muxtra-slot).
   sed -i 's|^\(/dev/muxtra/muxtra-efi .*vfat  *\)umask=0077 |\1umask=0077,ro |' "$TARGET/etc/fstab"
@@ -459,6 +468,62 @@ PasswordAuthentication no
 KbdInteractiveAuthentication no
 PermitRootLogin no
 EOF
+  if [ "$locks_ssh" = 1 ]; then
+    # SSH settings locked (boot.locked has "ssh"), so nothing on the Mac
+    # can lock the person out: the SSH server reads only Muxtra's own
+    # settings, and always takes the keys from muxtra.toml from a file of
+    # Muxtra's, next to the user's own ~/.ssh/authorized_keys. muxtra-slot
+    # makes these files unchangeable at every start (see muxtra-slot).
+    install -d -m 0755 "$TARGET/etc/muxtra/ssh/authorized_keys"
+    printf '%s\n' "${SSH_KEYS[@]}" > "$TARGET/etc/muxtra/ssh/authorized_keys/$USER_NAME"
+    chmod 0644 "$TARGET/etc/muxtra/ssh/authorized_keys/$USER_NAME"
+    cat > "$TARGET/etc/muxtra/ssh/sshd_config" <<'EOF'
+# Muxtra: the SSH server's settings. They are locked in muxtra.toml
+# (boot.locked has "ssh"), so the SSH server reads only this file, not
+# /etc/ssh/sshd_config or /etc/ssh/sshd_config.d/. The keys from
+# muxtra.toml are in /etc/muxtra/ssh/authorized_keys/; keys added to
+# ~/.ssh/authorized_keys work too. To change any of it on purpose, run
+# `muxtra unlock ssh` on your own Mac first.
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PermitRootLogin no
+PubkeyAuthentication yes
+AuthorizedKeysFile /etc/muxtra/ssh/authorized_keys/%u .ssh/authorized_keys
+UsePAM yes
+X11Forwarding yes
+PrintMotd no
+AcceptEnv LANG LC_* COLORTERM NO_COLOR
+Subsystem sftp /usr/lib/openssh/sftp-server
+EOF
+    chmod 0644 "$TARGET/etc/muxtra/ssh/sshd_config"
+    printf '%s\n' "# The SSH settings are locked in muxtra.toml, so the SSH server reads" \
+      "# /etc/muxtra/ssh/sshd_config instead of this folder." \
+      | cat - "$TARGET/etc/ssh/sshd_config.d/muxtra.conf" > "$TARGET/etc/ssh/sshd_config.d/muxtra.conf.new"
+    mv "$TARGET/etc/ssh/sshd_config.d/muxtra.conf.new" "$TARGET/etc/ssh/sshd_config.d/muxtra.conf"
+    install -d "$TARGET/etc/systemd/system/ssh.service.d"
+    # Empty lines reset Debian's own: no /etc/default/ssh options and no
+    # "do not run" file can change how the SSH server starts.
+    cat > "$TARGET/etc/systemd/system/ssh.service.d/muxtra-locks.conf" <<'EOF'
+# Muxtra: the SSH settings are locked in muxtra.toml, so the SSH server
+# starts with /etc/muxtra/ssh/sshd_config and nothing else.
+[Unit]
+ConditionPathExists=
+
+[Service]
+EnvironmentFile=
+ExecStartPre=
+ExecStartPre=/usr/sbin/sshd -t -f /etc/muxtra/ssh/sshd_config
+ExecStart=
+ExecStart=/usr/sbin/sshd -D -f /etc/muxtra/ssh/sshd_config
+ExecReload=
+ExecReload=/usr/sbin/sshd -t -f /etc/muxtra/ssh/sshd_config
+ExecReload=/bin/kill -HUP $MAINPID
+EOF
+    # (sshd -t wants its runtime folder, which systemd makes on the Mac.)
+    install -d -m 0755 "$TARGET/run/sshd"
+    in_target /usr/sbin/sshd -t -f /etc/muxtra/ssh/sshd_config \
+      || { echo "Muxtra's locked SSH settings did not pass the SSH server's own check." >&2; exit 1; }
+  fi
   rm -f "$TARGET"/etc/ssh/ssh_host_*
   cat > "$TARGET/etc/systemd/system/muxtra-ssh-host-keys.service" <<'EOF'
 [Unit]

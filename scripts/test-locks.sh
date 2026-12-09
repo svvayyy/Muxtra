@@ -1,8 +1,10 @@
 #!/bin/bash
-# Proves the locked kernel and bootloader (boot.locked) in a virtual Mac:
+# Proves the locked kernel, bootloader and SSH settings (boot.locked) in a
+# virtual Mac:
 #
-#   1. after the first start, both are locked: the boot partition is
-#      read-only, the kernel packages are held, the boot files are recorded,
+#   1. after the first start, all three are locked: the boot partition is
+#      read-only, the kernel packages are held, the SSH settings are
+#      immutable, the boot files are recorded,
 #   2. root (as an agent with sudo would) cannot change them with the usual
 #      tools: writing the boot partition, bootctl, apt, update-initramfs,
 #      or unlocking without an approval or with the wrong key,
@@ -12,11 +14,15 @@
 #      and `muxtra-slot lock` locks it again,
 #   5. an unlock locks again on its own when its time runs out,
 #   6. a restart locks again,
-#   7. updates still work while locked, with an approval, and not without.
+#   7. SSH: root cannot change the locked SSH settings, the keys from
+#      muxtra.toml still let you in after an agent breaks the usual SSH
+#      setup, a restart turns a disabled SSH server back on, getting around
+#      the lock is seen, and an approved unlock lets them change,
+#   8. updates still work while locked, with an approval, and not without.
 #
 #   [MUXTRA_TEST_KEY=~/.ssh/key] scripts/test-locks.sh path/to/build/<name>.img [ssh user]
 #
-# The image must lock both (the starters do). Approvals are signed with
+# The image must lock all three (the starters do). Approvals are signed with
 # MUXTRA_TEST_KEY (or your default key), which the image must accept.
 # Works on a copy of the image. Needs QEMU. About 15 minutes on Apple
 # Silicon. The virtual Mac is stopped when the test ends.
@@ -110,11 +116,12 @@ facts() { vm 'sudo -n muxtra-slot locks --facts'; }
 fact() { facts | awk -F '\t' -v k="$1" '$1 == k {print $2}'; }
 expect() { [ "$(fact "$1")" = "$2" ] || { facts; fail "$1 should be \"$2\"."; }; }
 expect_held() {
-  expect lock-list bootloader,kernel
+  expect lock-list bootloader,kernel,ssh
   expect lock-unlocked ""
   expect lock-esp ro
   expect lock-record yes
   expect lock-changed ""
+  expect lock-ssh held
 }
 initrd_sha() { vm 'sudo -n sha256sum /boot/efi/muxtra-a/initrd' | cut -c1-64; }
 # Whether slot A's boot entry has the test word added to /etc/kernel/cmdline.
@@ -196,7 +203,7 @@ expect lock-esp rw
 out="$(vm 'sudo -n bootctl install 2>&1')" && fail "bootctl install ran while only the kernel was unlocked."
 vm 'sudo -n update-initramfs -u >/dev/null 2>&1' || fail "update-initramfs failed while unlocked."
 entry_has_test_word || fail "The kernel settings did not reach the boot entry while unlocked."
-grep -q '^Locked: bootloader kernel\.$' <<<"$(vm 'sudo -n muxtra-slot lock')" || fail "lock did not say what it locked."
+grep -q '^Locked: bootloader kernel ssh\.$' <<<"$(vm 'sudo -n muxtra-slot lock')" || fail "lock did not say what it locked."
 facts
 # The new entry is now the one Muxtra expects.
 expect_held
@@ -221,7 +228,73 @@ facts
 expect_held
 [ "$(held_kernels)" -ge 1 ] || fail "The kernel packages were not held after the restart."
 
-say "7. Updates still work while locked, with an approval"
+say "7. SSH settings"
+vm 'systemctl show -p ExecStart ssh.service' | grep -q -- '-f /etc/muxtra/ssh/sshd_config' \
+  || fail "The SSH server does not start with Muxtra's locked settings."
+for f in /etc/muxtra/ssh/sshd_config "/etc/muxtra/ssh/authorized_keys/$user" /etc/muxtra/ssh/authorized_keys \
+         /etc/systemd/system/ssh.service.d /etc/muxtra/locked /etc/muxtra/approvers; do
+  flags="$(vm "lsattr -d $f")"
+  [[ "${flags%% *}" == *i* ]] || fail "$f is not immutable."
+done
+# Root, as an agent with sudo would, with the usual tools.
+vm 'sudo -n sh -c "echo PasswordAuthentication yes >> /etc/muxtra/ssh/sshd_config" 2>&1' && fail "Root changed the locked SSH settings."
+vm "sudo -n rm -f /etc/muxtra/ssh/authorized_keys/$user 2>&1" && fail "Root removed the keys from muxtra.toml."
+vm 'sudo -n sh -c "printf \"[Service]\\nExecStart=\\n\" > /etc/systemd/system/ssh.service.d/zz.conf" 2>&1' \
+  && fail "Root added a drop-in for the SSH server."
+vm 'sudo -n sh -c ": > /etc/muxtra/locked" 2>&1' && fail "Root emptied the lock list."
+vm 'sudo -n sh -c "echo ssh-ed25519 AAAA agent >> /etc/muxtra/approvers" 2>&1' && fail "Root added an approver."
+out="$(vm 'sudo -n DEBIAN_FRONTEND=noninteractive apt-get -y -q remove openssh-server 2>&1')" && fail "apt removed the SSH server."
+grep -q "SSH settings are locked" <<<"$out" || fail "apt did not say the SSH settings are locked: $out"
+# What agents do to the usual SSH setup by accident: the person's own key
+# file, Debian's SSH settings and options, and the "do not run" file.
+vm 'mv ~/.ssh ~/.ssh.gone'
+vm 'sudo -n sh -c "echo DenyUsers '"$user"' >> /etc/ssh/sshd_config; echo PubkeyAuthentication no > /etc/ssh/sshd_config.d/00-agent.conf; echo SSHD_OPTS=\"-o PubkeyAuthentication=no\" >> /etc/default/ssh; touch /etc/ssh/sshd_not_to_be_run"'
+vm 'sudo -n systemctl restart ssh.service' || fail "The SSH server did not restart."
+sleep 2
+[ "$(vm 'echo in')" = in ] || fail "The keys from muxtra.toml did not let you in after the usual SSH setup broke."
+vm 'mv ~/.ssh.gone ~/.ssh'
+vm 'sudo -n sh -c "sed -i \"/^DenyUsers /d\" /etc/ssh/sshd_config; rm -f /etc/ssh/sshd_config.d/00-agent.conf /etc/ssh/sshd_not_to_be_run; sed -i \"/^SSHD_OPTS=.*PubkeyAuthentication=no/d\" /etc/default/ssh"'
+# A disabled and masked SSH server comes back with a restart.
+vm 'sudo -n systemctl disable ssh.service >/dev/null 2>&1; sudo -n systemctl mask ssh.service >/dev/null 2>&1'
+[ "$(vm 'systemctl is-enabled ssh.service' || true)" = masked ] || fail "Could not mask the SSH server for the test."
+restart
+[ "$(vm 'systemctl is-enabled ssh.service')" = enabled ] || fail "The restart did not turn the SSH server back on."
+expect_held
+# Getting around the lock is seen.
+vm 'sudo -n sh -c "chattr -i /etc/muxtra/ssh/sshd_config && echo \"# changed by hand\" >> /etc/muxtra/ssh/sshd_config && chattr +i /etc/muxtra/ssh/sshd_config"'
+expect lock-changed ssh
+grep -q '/etc/muxtra/ssh/sshd_config' <<<"$(fact lock-changed-detail)" || fail "The detail does not name the SSH settings file."
+# (Written in place: the folder stays immutable, so sed -i could not
+# make its temporary file there.)
+vm 'sudo -n sh -c "chattr -i /etc/muxtra/ssh/sshd_config && grep -v \"changed by hand\" /etc/muxtra/ssh/sshd_config > /tmp/sshd_config.muxtra && cat /tmp/sshd_config.muxtra > /etc/muxtra/ssh/sshd_config && rm /tmp/sshd_config.muxtra && chattr +i /etc/muxtra/ssh/sshd_config"'
+expect_held
+# An approved unlock lets them change; the boot partition stays read-only.
+vm 'sudo -n muxtra-slot unlock ssh 2>&1' && fail "Unlocked SSH without an approval."
+a="$(approval "unlock ssh")"
+vm "sudo -n muxtra-slot unlock ssh --approval $a"
+grep -q '^ssh' <<<"$(fact lock-unlocked)" || fail "The SSH settings are not unlocked."
+expect lock-ssh open
+expect lock-esp ro
+vm 'sudo -n sh -c "echo ClientAliveInterval 60 >> /etc/muxtra/ssh/sshd_config"' || fail "The unlocked SSH settings could not be changed."
+vm 'sudo -n systemctl reload ssh.service' || fail "The SSH server did not take the changed settings."
+grep -q '^Locked: bootloader kernel ssh\.$' <<<"$(vm 'sudo -n muxtra-slot lock ssh')" || fail "lock ssh did not say what it locked."
+expect_held
+vm 'sudo -n sh -c "echo ClientAliveInterval 30 >> /etc/muxtra/ssh/sshd_config" 2>&1' && fail "The SSH settings stayed changeable after lock."
+[ "$(vm 'echo in')" = in ] || fail "Signing in failed after the SSH settings changed."
+# Each unlock runs out on its own time: a longer unlock of the kernel
+# afterwards does not keep the SSH settings open.
+a="$(approval "unlock ssh")"
+vm "sudo -n muxtra-slot unlock ssh --minutes 1 --approval $a"
+a="$(approval "unlock kernel")"
+vm "sudo -n muxtra-slot unlock kernel --minutes 30 --approval $a"
+echo "Waiting for the SSH unlock to run out..."
+sleep 80
+expect lock-ssh held
+grep -q '^kernel' <<<"$(fact lock-unlocked)" || fail "The kernel should still be unlocked."
+vm 'sudo -n muxtra-slot lock kernel' >/dev/null
+expect_held
+
+say "8. Updates still work while locked, with an approval"
 out="$(gzip -1 -c "$work/root.img" | vm "gzip -dc | sudo -n muxtra-slot install --size $root_bytes --sha256 $root_sha 2>&1")" \
   && fail "An update without an approval was installed."
 grep -q "needs an approval" <<<"$out" || fail "The refused update did not say why: $out"

@@ -160,7 +160,8 @@ pub fn probe_script(manifest: &Manifest) -> String {
             crate::quote(&pkg)
         ));
     }
-    // Locks: lock-list, lock-unlocked, lock-esp, lock-record, lock-changed.
+    // Locks: lock-list, lock-unlocked, lock-esp, lock-record, lock-changed,
+    // lock-ssh.
     s.push_str("sudo -n /usr/sbin/muxtra-slot locks --facts 2>/dev/null\n");
     // A missing optional tool (like Node on the base starter) leaves the
     // last test false. That is a fact, not a failed probe.
@@ -209,7 +210,25 @@ fn signal_words(dbm: i64) -> &'static str {
     }
 }
 
-/// Whether the locked kernel and bootloader held (see `locks`).
+/// "a", "a and b", "a, b and c".
+fn and_list(items: &[String]) -> String {
+    match items {
+        [] => String::new(),
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
+/// A lock's id as people say it: "ssh" is "SSH settings".
+fn lock_name(id: &str) -> String {
+    if id == "ssh" {
+        "SSH settings".to_string()
+    } else {
+        id.to_string()
+    }
+}
+
+/// Whether the locked kernel, bootloader and SSH settings held (see `locks`).
 fn locks_row(manifest: &Manifest, facts: &BTreeMap<String, String>) -> Check {
     let fact = |k: &str| facts.get(k).map(String::as_str).unwrap_or("");
     let list = |k: &str| -> Vec<String> {
@@ -232,7 +251,8 @@ fn locks_row(manifest: &Manifest, facts: &BTreeMap<String, String>) -> Check {
     if wanted.is_empty() {
         return Check::new("Locks", Status::Pass, "nothing is locked in muxtra.toml");
     }
-    let names = wanted.join(" and ");
+    let named = |ids: &[String]| and_list(&ids.iter().map(|i| lock_name(i)).collect::<Vec<_>>());
+    let names = named(&wanted);
     if !facts.contains_key("lock-list") {
         return if fact("sudo") == "pass" {
             Check::new(
@@ -255,7 +275,7 @@ fn locks_row(manifest: &Manifest, facts: &BTreeMap<String, String>) -> Check {
         let now = if here.is_empty() {
             "nothing".to_string()
         } else {
-            format!("the {}", here.join(" and "))
+            format!("the {}", named(&here))
         };
         return Check::new(
             "Locks",
@@ -267,6 +287,18 @@ fn locks_row(manifest: &Manifest, facts: &BTreeMap<String, String>) -> Check {
     }
     let unlocked = fact("lock-unlocked");
     let changed = fact("lock-changed-detail");
+    // "kernel for 42 more min,ssh for 5 more min" -> kernel, ssh.
+    let open: Vec<&str> = unlocked
+        .split(',')
+        .filter_map(|u| u.split_whitespace().next())
+        .collect();
+    let wants = |id: &str| wanted.iter().any(|w| w == id);
+    // The boot partition is writable on purpose while the kernel or the
+    // bootloader is unlocked; otherwise it must be read-only.
+    let esp_must_be_ro = (wants("kernel") || wants("bootloader"))
+        && !open.contains(&"kernel")
+        && !open.contains(&"bootloader");
+    let ssh_must_hold = wants("ssh") && !open.contains(&"ssh");
     if !changed.is_empty() {
         Check::new(
             "Locks",
@@ -276,6 +308,18 @@ fn locks_row(manifest: &Manifest, facts: &BTreeMap<String, String>) -> Check {
                 changed.replace(';', ", ")
             ),
         )
+    } else if esp_must_be_ro && fact("lock-esp") != "ro" {
+        Check::new(
+            "Locks",
+            Status::Fail,
+            "the boot partition is writable, so the lock is not holding. `muxtra lock` or a restart locks it again",
+        )
+    } else if ssh_must_hold && fact("lock-ssh") != "held" {
+        Check::new(
+            "Locks",
+            Status::Fail,
+            "the SSH settings can be changed, so that lock is not holding. `muxtra lock` or a restart locks them again",
+        )
     } else if !unlocked.is_empty() {
         Check::new(
             "Locks",
@@ -284,12 +328,6 @@ fn locks_row(manifest: &Manifest, facts: &BTreeMap<String, String>) -> Check {
                 "unlocked on purpose: {}. `muxtra lock` locks it again",
                 unlocked.replace(',', ", ")
             ),
-        )
-    } else if fact("lock-esp") != "ro" {
-        Check::new(
-            "Locks",
-            Status::Fail,
-            "the boot partition is writable, so the lock is not holding. `muxtra lock` or a restart locks it again",
         )
     } else if fact("lock-record") != "yes" {
         Check::new(
@@ -777,8 +815,8 @@ mod tests {
              tailscale\t1.104.7\ntailscale-state\tNeedsLogin\nmosh\tyes\npkg:git\tinstall ok installed\n\
              service:iwd\tactive\nwifi-networks\t1\ninternet\tyes\nping\tyes\nmemtotal\t1967\n\
              agent:claude-code\t2.1.331\nagent:codex\t0.172.0\nagent-in:codex\t1\n\
-             lock-list\tbootloader,kernel\nlock-unlocked\t\nlock-esp\tro\nlock-record\tyes\n\
-             lock-changed\t\nlock-changed-detail\t\n",
+             lock-list\tbootloader,kernel,ssh\nlock-unlocked\t\nlock-esp\tro\nlock-record\tyes\n\
+             lock-changed\t\nlock-changed-detail\t\nlock-ssh\theld\n",
         )
     }
 
@@ -887,8 +925,32 @@ mod tests {
         assert_eq!(ok.status, Status::Pass);
         assert_eq!(
             ok.detail,
-            "bootloader and kernel locked, unchanged since Muxtra put them there"
+            "bootloader, kernel and SSH settings locked, unchanged since Muxtra put them there"
         );
+        let ssh_open = locks(&[("lock-ssh", "open")]);
+        assert_eq!(ssh_open.status, Status::Fail);
+        assert!(ssh_open.detail.contains("SSH settings can be changed"));
+        let ssh_unlocked = locks(&[
+            ("lock-ssh", "open"),
+            ("lock-unlocked", "ssh for 5 more min"),
+        ]);
+        assert_eq!(ssh_unlocked.status, Status::Pass);
+        // Only SSH unlocked: the boot partition must still be read-only.
+        let mixed = locks(&[
+            ("lock-ssh", "open"),
+            ("lock-esp", "rw"),
+            ("lock-unlocked", "ssh for 5 more min"),
+        ]);
+        assert_eq!(mixed.status, Status::Fail);
+        assert!(mixed.detail.contains("boot partition is writable"));
+        // Only the kernel unlocked: the SSH settings must still hold.
+        let mixed = locks(&[
+            ("lock-ssh", "open"),
+            ("lock-esp", "rw"),
+            ("lock-unlocked", "kernel for 42 more min"),
+        ]);
+        assert_eq!(mixed.status, Status::Fail);
+        assert!(mixed.detail.contains("SSH settings can be changed"));
         let changed = locks(&[
             ("lock-changed", "kernel"),
             ("lock-changed-detail", "slot A's initrd"),
@@ -922,14 +984,38 @@ mod tests {
         assert!(row(&old).detail.contains("before locks existed"));
         old.insert("sudo".into(), "pass".into());
         assert_eq!(row(&old).status, Status::Untested);
-        let (none, p2) =
-            setup(&AGENT.replace("locked = [\"bootloader\", \"kernel\"]", "locked = []"));
+        let (none, p2) = setup(&AGENT.replace(
+            "locked = [\"bootloader\", \"kernel\", \"ssh\"]",
+            "locked = []",
+        ));
+        // Only SSH locked: the boot partition may be writable.
+        let (only_ssh, p3) = setup(&AGENT.replace(
+            "locked = [\"bootloader\", \"kernel\", \"ssh\"]",
+            "locked = [\"ssh\"]",
+        ));
+        let mut facts = healthy();
+        facts.insert("lock-list".into(), "ssh".into());
+        facts.insert("lock-esp".into(), "rw".into());
+        let r = report(&only_ssh, &p3, &seen(), &facts)
+            .into_iter()
+            .find(|c| c.name == "Locks")
+            .unwrap();
+        assert_eq!(r.status, Status::Pass, "{}", r.detail);
+        assert_eq!(
+            r.detail,
+            "SSH settings locked, unchanged since Muxtra put them there"
+        );
         let r = report(&none, &p2, &seen(), &healthy())
             .into_iter()
             .find(|c| c.name == "Locks")
             .unwrap();
         assert_eq!(r.detail, "nothing is locked in muxtra.toml");
         assert!(probe_script(&m).contains("muxtra-slot locks --facts"));
+        assert_eq!(
+            and_list(&["a".into(), "b".into(), "c".into()]),
+            "a, b and c"
+        );
+        assert_eq!(and_list(&["a".into(), "b".into()]), "a and b");
     }
 
     fn real_mac() -> BTreeMap<String, String> {

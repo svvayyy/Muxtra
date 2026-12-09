@@ -1,8 +1,10 @@
-//! Locked parts (`boot.locked`): the kernel and the bootloader.
+//! Locked parts (`boot.locked`): the kernel, the bootloader and the SSH
+//! settings.
 //!
 //! On the Mac, `muxtra-slot` keeps them locked: the boot partition is
-//! read-only, apt and bootctl refuse to change them, and a fingerprint of
-//! the boot files shows if anything changed them another way. Unlocking,
+//! read-only, apt and bootctl refuse to change them, the SSH server's
+//! settings and the keys from muxtra.toml are immutable, and a fingerprint
+//! shows if anything changed them another way. Unlocking,
 //! and updating a locked kernel, need an approval: a signature made here,
 //! on the person's own Mac, with one of the SSH keys from muxtra.toml, over
 //! a one-time nonce from the Mac. An agent on the Mac does not have the
@@ -69,10 +71,15 @@ pub fn parse_locked(output: &str) -> Option<Vec<String>> {
     })
 }
 
-/// "the kernel", "the bootloader", "the kernel and the bootloader".
+/// "the kernel", "the kernel and the bootloader", "the kernel, the
+/// bootloader and the SSH settings".
 pub fn words(parts: &[Locked]) -> String {
-    let names: Vec<String> = parts.iter().map(|p| format!("the {}", p.id())).collect();
-    names.join(" and ")
+    let names: Vec<String> = parts.iter().map(|p| format!("the {}", p.name())).collect();
+    match names.as_slice() {
+        [] => String::new(),
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
 }
 
 #[cfg(test)]
@@ -136,6 +143,14 @@ mod tests {
         assert_eq!(
             words(&[Locked::Kernel, Locked::Bootloader]),
             "the kernel and the bootloader"
+        );
+        assert_eq!(
+            words(&[Locked::Kernel, Locked::Bootloader, Locked::Ssh]),
+            "the kernel, the bootloader and the SSH settings"
+        );
+        assert_eq!(
+            parse_locked("Locked: bootloader kernel ssh.\n"),
+            Some(vec!["bootloader".into(), "kernel".into(), "ssh".into()])
         );
     }
 }
