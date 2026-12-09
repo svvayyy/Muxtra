@@ -1,8 +1,10 @@
 #!/bin/bash
 # Builds one test image and runs every virtual-Mac test against it:
 # rollback, two drives, unnamed install, startup disk, whole drive, locks.
+# Then the first start of a ready-made image (test-first-start.sh).
 #
-#   [MUXTRA_TEST_KEY=~/.ssh/key] scripts/test-all-vm.sh [--image path/to/<name>.img] [--keep]
+#   [MUXTRA_TEST_KEY=~/.ssh/key] scripts/test-all-vm.sh [--image path/to/<name>.img]
+#       [--ready-made path/to/ready-made.img] [--keep]
 #
 # Without --image, makes a throwaway project from the base starter (for a
 # Mac without a T chip, which builds fastest) and builds it. The image
@@ -10,6 +12,8 @@
 # throwaway key is made for this run. With --image, MUXTRA_TEST_KEY must be
 # a key that image accepts (or a default key of yours must be).
 # Every test runs even if an earlier one fails; the summary lists each.
+# Without --ready-made, it also builds the ready-made image for Macs without
+# a T2 chip (`muxtra image build --family intel`), another 10 minutes.
 # --keep leaves the throwaway project and image in place.
 # Takes about 45 minutes on Apple Silicon, most of it the rollback test.
 # Needs QEMU and Rust. Every virtual Mac is stopped when its test ends.
@@ -18,12 +22,14 @@ set -euo pipefail
 
 here="$(cd "$(dirname "$0")/.." && pwd)"
 image=""
+ready=""
 keep=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --image) image="${2:?--image needs a path}"; shift 2 ;;
+    --ready-made) ready="${2:?--ready-made needs a path}"; shift 2 ;;
     --keep) keep=1; shift ;;
-    *) echo "Usage: scripts/test-all-vm.sh [--image path/to/image.img] [--keep]" >&2; exit 2 ;;
+    *) echo "Usage: scripts/test-all-vm.sh [--image path/to/image.img] [--ready-made path/to/image.img] [--keep]" >&2; exit 2 ;;
   esac
 done
 
@@ -88,9 +94,23 @@ for t in rollback two-drives unnamed-install startup-disk whole-drive locks; do
   fi
 done
 
+say "test-first-start"
+started=$SECONDS
+if [ -z "$ready" ]; then
+  echo "Building the ready-made image for Macs without a T2 chip"
+  "$MUXTRA" image build --family intel --out "$work/ready-made-intel.img" --yes >/dev/null \
+    && ready="$work/ready-made-intel.img"
+fi
+if [ -n "$ready" ] && "$here/scripts/test-first-start.sh" "$ready"; then
+  results+=("passed  test-first-start ($(clock $((SECONDS - started))))")
+else
+  results+=("FAILED  test-first-start ($(clock $((SECONDS - started))))")
+  failed=1
+fi
+
 say "Summary"
 printf '%s\n' "${results[@]}"
-if pgrep -f "qemu-system-x86_64.*/muxtra-(rollback|two|startup|unnamed|whole|locks)" >/dev/null 2>&1; then
+if pgrep -f "qemu-system-x86_64.*/muxtra-(rollback|two|startup|unnamed|whole|locks|first)" >/dev/null 2>&1; then
   echo "Warning: a test virtual Mac is still running." >&2
 fi
 exit "$failed"
