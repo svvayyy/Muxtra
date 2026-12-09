@@ -629,9 +629,11 @@ late() {
 
 # --- Status --------------------------------------------------------------------
 
-# One word, then a sentence: none, waiting, working, failed or done.
+# One word, then a sentence: none, unknown, waiting, working, failed or done.
 state() {
   if [ ! -e "$FAMILY_FILE" ]; then echo "none"; return; fi
+  # Its notes are root's only.
+  if [ -d "$STATE" ] && [ ! -r "$STATE" ]; then echo "unknown Only root can see it: run \`sudo /usr/lib/muxtra/setup status\`."; return; fi
   if [ -e "$STATE/done" ]; then echo "done The first start set up everything in the settings."; return; fi
   local failed
   failed="$(awk '$2 == "failed" { $1 = ""; $2 = ""; sub(/^ +/, ""); print }' "$STEPS" 2>/dev/null | paste -sd ' ' -)"

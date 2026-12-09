@@ -1189,7 +1189,7 @@ works on Debian works here: use apt, systemd and the usual tools.
     /etc/ssh/sshd_config.d/ are ignored while SSH is locked; keys added to
     ~/.ssh/authorized_keys still work.
 - **Wi-Fi** is iwd (`iwctl`), with addresses from systemd-networkd.
-- **First start.** On a ready-made image, `/usr/lib/muxtra/setup status`
+- **First start.** On a ready-made image, `sudo /usr/lib/muxtra/setup status`
   says whether the first start finished (drivers, coding agents).
 EOF
 chmod 0644 "$TARGET/usr/share/muxtra/AGENTS.md"
