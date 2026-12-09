@@ -79,6 +79,17 @@ jobs:
           mkdir -p out
           target/release/muxtra image build --family "${{ matrix.family }}" --out "out/muxtra-$VERSION-${{ matrix.family }}.img" --yes
 
+      - name: Keep the builder's console if the build failed
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: build-log-${{ matrix.family }}
+          path: |
+            out/*.log
+            out/.work-*/*.log
+          if-no-files-found: warn
+          retention-days: 7
+
       - name: Test its first start in a virtual Mac
         run: |
           # The image is for a whole family; the test sets it up as a

@@ -39,6 +39,10 @@ pub struct BuildArgs {
 /// Longest a build may take before Muxtra gives up on it.
 const TIMEOUT: Duration = Duration::from_secs(60 * 60);
 
+/// Longest wait for the builder to start its first step. It usually takes
+/// under a minute, two or three when everything is emulated.
+const START_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+
 /// A manifest with everything worked out, ready to build or check.
 pub struct Prepared {
     pub manifest: Manifest,
@@ -334,16 +338,36 @@ pub fn build_raw(job: &Job, yes: bool) -> Result<PathBuf, Failure> {
         if progress.result.is_some() {
             break progress;
         }
+        // What the builder said goes next to the image, so a build that
+        // stops can be looked into.
+        let keep_log = |why: String| -> Failure {
+            let path = build_dir.join(format!("{}.console.log", job.name));
+            let _ = fs::copy(&console, &path);
+            let tail: Vec<&str> = log.lines().rev().take(8).collect();
+            let tail: Vec<&str> = tail.into_iter().rev().collect();
+            Failure(format!(
+                "{why} The builder's last words:\n  {}\nIts whole console is in `{}`.",
+                tail.join("\n  "),
+                path.display()
+            ))
+        };
         if let Some(status) = vm.try_wait()? {
             let qemu_said = fs::read_to_string(work.join("qemu.log")).unwrap_or_default();
-            return Err(Failure(format!(
+            return Err(keep_log(format!(
                 "The builder VM stopped before finishing ({status}). {}",
                 qemu_said.lines().last().unwrap_or("")
             )));
         }
+        if shown_step == 0 && started.elapsed() > START_TIMEOUT {
+            let _ = vm.kill();
+            return Err(keep_log(
+                "The builder did not start building within 15 minutes, so Muxtra stopped it."
+                    .to_string(),
+            ));
+        }
         if started.elapsed() > TIMEOUT {
             let _ = vm.kill();
-            return Err(Failure(
+            return Err(keep_log(
                 "The build took over an hour, so Muxtra stopped it.".to_string(),
             ));
         }
