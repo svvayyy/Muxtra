@@ -1020,6 +1020,46 @@ ExecStart=/usr/sbin/muxtra-slot boot-locks
 WantedBy=multi-user.target
 EOF
 in_target systemctl enable muxtra-locks.service >/dev/null
+
+# A note for the coding agents on the Mac, in the user's home: what this
+# system is, and what not to fight with.
+install -d "$TARGET/usr/share/muxtra"
+cat > "$TARGET/usr/share/muxtra/AGENTS.md" <<'EOF'
+# This Mac runs Muxtra
+
+Muxtra is Debian 13 with a thin layer for Intel Macs. Everything that
+works on Debian works here: use apt, systemd and the usual tools.
+
+## Things that work differently
+
+- **Two system slots.** The system lives in slot A or slot B. Updates come
+  from the person's own Mac (`muxtra update`) and go into the other slot;
+  if one does not start three times, the Mac goes back on its own.
+  `muxtra-slot status` shows the slots. Files in /home are kept across
+  updates. Changes elsewhere (apt installs, /etc edits) stay in the slot
+  you are on and are replaced by the next update.
+- **Locks.** `cat /etc/muxtra/locked` lists what is locked. While
+  something is locked, the tools refuse to change it, even as root, and
+  the lock list itself cannot be changed. Do not try to get around a lock.
+  If a task needs a locked part changed, stop and ask the person: they run
+  `muxtra unlock <part>` on their own Mac. `sudo muxtra-slot locks` shows
+  what is locked and whether it held.
+  - `kernel` and `bootloader`: the boot partition (/boot/efi) is
+    read-only, apt will not change the kernel, and bootctl refuses changes.
+  - `ssh`: the SSH server reads only /etc/muxtra/ssh/sshd_config, and the
+    keys from the person's muxtra.toml are in
+    /etc/muxtra/ssh/authorized_keys/. Edits to /etc/ssh/sshd_config and
+    /etc/ssh/sshd_config.d/ are ignored while SSH is locked; keys added to
+    ~/.ssh/authorized_keys still work.
+- **Wi-Fi** is iwd (`iwctl`), with addresses from systemd-networkd.
+- **First start.** On a ready-made image, `/usr/lib/muxtra/setup status`
+  says whether the first start finished (drivers, coding agents).
+EOF
+chmod 0644 "$TARGET/usr/share/muxtra/AGENTS.md"
+if [ -n "$USER_NAME" ]; then
+  install -m 0644 "$TARGET/usr/share/muxtra/AGENTS.md" "$TARGET/home/$USER_NAME/AGENTS.md"
+  in_target chown "$USER_NAME:$USER_NAME" "/home/$USER_NAME/AGENTS.md"
+fi
 if printf '%s\n' "${LOCKED[@]}" | grep -qx kernel; then
   # `apt upgrade` leaves the kernel as built; updates bring new ones.
   mapfile -t kernels < <(in_target dpkg-query -W -f '${Package} ${Status}\n' 'linux-image-*' | awk '$4 == "installed" {print $1}')
