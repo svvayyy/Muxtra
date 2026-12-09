@@ -69,6 +69,13 @@ vm 'sudo -n muxtra-slot startup-disk status'
 before="$(vm 'sudo -n sh -c "cat /sys/firmware/efi/efivars/BootOrder-8be4df61-93ca-11d2-aa0d-00e098032b8c | od -An -tx1"' | tr -d ' \n')"
 echo "BootOrder before: $before"
 
+say "The note for agents comes back when it is missing (as after an update)"
+vm 'test -f ~/AGENTS.md' || fail "No note for agents in the home folder."
+vm 'rm -f ~/AGENTS.md && sudo -n systemctl start muxtra-agents-note.service && grep -q "This Mac runs Muxtra" ~/AGENTS.md' \
+  || fail "The note for agents did not come back."
+vm 'echo mine > ~/AGENTS.md && sudo -n systemctl start muxtra-agents-note.service && grep -qx mine ~/AGENTS.md' \
+  || fail "The note for agents replaced the user's own file."
+
 say "Making Muxtra the startup disk"
 vm 'sudo -n muxtra-slot startup-disk muxtra'
 vm 'sudo -n muxtra-slot startup-disk status' | grep -q "starts Muxtra" || fail "status does not say Muxtra."

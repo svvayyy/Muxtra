@@ -1187,6 +1187,29 @@ if [ -n "$USER_NAME" ]; then
   install -m 0644 "$TARGET/usr/share/muxtra/AGENTS.md" "$TARGET/home/$USER_NAME/AGENTS.md"
   in_target chown "$USER_NAME:$USER_NAME" "/home/$USER_NAME/AGENTS.md"
 fi
+# An update keeps the home folder, so the note also goes in at every start
+# when it is missing (written as the user; an existing one is left as is).
+cat > "$TARGET/usr/lib/muxtra/agents-note" <<'EOF'
+#!/bin/sh
+u="$(cat /etc/muxtra/user 2>/dev/null)" || exit 0
+[ -n "$u" ] && [ -d "/home/$u" ] && id "$u" >/dev/null 2>&1 || exit 0
+exec runuser -u "$u" -- env HOME="/home/$u" sh -c \
+  '[ -e "$HOME/AGENTS.md" ] || [ -L "$HOME/AGENTS.md" ] || cat >"$HOME/AGENTS.md"' </usr/share/muxtra/AGENTS.md
+EOF
+chmod 0755 "$TARGET/usr/lib/muxtra/agents-note"
+cat > "$TARGET/etc/systemd/system/muxtra-agents-note.service" <<'EOF'
+[Unit]
+Description=Put the note for agents in the home folder, if it is missing
+After=local-fs.target muxtra-setup.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/muxtra/agents-note
+
+[Install]
+WantedBy=multi-user.target
+EOF
+in_target systemctl enable muxtra-agents-note.service >/dev/null
 if printf '%s\n' "${LOCKED[@]}" | grep -qx kernel; then
   # `apt upgrade` leaves the kernel as built; updates bring new ones.
   mapfile -t kernels < <(in_target dpkg-query -W -f '${Package} ${Status}\n' 'linux-image-*' | awk '$4 == "installed" {print $1}')
