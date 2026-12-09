@@ -307,6 +307,10 @@ fn plan_with(
     var("TAILSCALE_SERVER", &tailscale_server);
     var("WITH_BLUETOOTH", flag(manifest.hardware.bluetooth));
     var("WIFI_POWER_SAVE", flag(manifest.hardware.wifi_power_save));
+    var(
+        "SCREEN_OFF_MINUTES",
+        &manifest.hardware.screen_off_minutes.to_string(),
+    );
     var("MODULE_LABEL", &modules_label);
     config.push_str(&format!("SSH_KEYS=({})\n", quote_list(&inputs.ssh_keys)));
     config.push_str(&format!("START=({})\n", quote_list(&start)));
@@ -882,6 +886,7 @@ mod tests {
             "LOCKED",
             "WITH_BLUETOOTH",
             "WIFI_POWER_SAVE",
+            "SCREEN_OFF_MINUTES",
         ] {
             assert!(
                 BUILDER_SH.contains(&format!("${var}"))
@@ -915,6 +920,22 @@ mod country_tests {
         assert!(!p.packages.iter().any(|x| x == "bluez"));
         assert!(p.config_sh.contains("WITH_BLUETOOTH='0'\n"));
         assert!(p.config_sh.contains("WIFI_POWER_SAVE='0'\n"));
+        // The screen turns off after 10 minutes with no typing, unless
+        // muxtra.toml says another time, or 0 for never.
+        assert!(p.config_sh.contains("SCREEN_OFF_MINUTES='10'\n"));
+        for minutes in [0, 45] {
+            let set = Manifest::parse(&format!(
+                "{}\n[hardware]\nscreen_off_minutes = {minutes}\n",
+                include_str!("../../../starters/agent.toml")
+            ))
+            .unwrap();
+            assert!(
+                plan(&set, &inputs)
+                    .unwrap()
+                    .config_sh
+                    .contains(&format!("SCREEN_OFF_MINUTES='{minutes}'\n"))
+            );
+        }
         let on = Manifest::parse(&format!(
             "{}\n[hardware]\nbluetooth = true\nwifi_power_save = true\n",
             include_str!("../../../starters/agent.toml")

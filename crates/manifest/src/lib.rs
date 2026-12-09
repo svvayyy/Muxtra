@@ -27,14 +27,23 @@ pub struct Manifest {
     /// Optional settings for the tailscale module.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tailscale: Option<Tailscale>,
-    /// Optional settings for the Mac's own hardware. Everything here is off
-    /// unless it is turned on.
+    /// Optional settings for the Mac's own hardware. Left out, Bluetooth
+    /// and Wi-Fi power saving are off, and the screen turns off after
+    /// [`SCREEN_OFF_MINUTES`] minutes with no typing.
     #[serde(default, skip_serializing_if = "Hardware::is_default")]
     pub hardware: Hardware,
 }
 
+/// How long the screen stays on with no typing, unless muxtra.toml says
+/// otherwise (`hardware.screen_off_minutes`).
+pub const SCREEN_OFF_MINUTES: i64 = 10;
+
+/// The longest `hardware.screen_off_minutes` can be: Linux counts the
+/// console's idle time in minutes, up to an hour.
+pub const SCREEN_OFF_MINUTES_MAX: i64 = 60;
+
 /// Settings for the Mac's own hardware.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Hardware {
     /// Bluetooth: installs BlueZ and starts it at boot. Off by default.
@@ -45,12 +54,39 @@ pub struct Hardware {
     /// it sends something itself.
     #[serde(default, skip_serializing_if = "is_false")]
     pub wifi_power_save: bool,
+    /// Minutes with no typing before the Mac's screen turns off (a key
+    /// press turns it back on). 10 by default: a Mac that agents work on
+    /// does not need its screen lit, and a picture that never changes
+    /// wears the panel. 0 keeps the screen on. At most 60.
+    #[serde(
+        default = "default_screen_off_minutes",
+        skip_serializing_if = "is_default_screen_off_minutes"
+    )]
+    pub screen_off_minutes: i64,
+}
+
+impl Default for Hardware {
+    fn default() -> Hardware {
+        Hardware {
+            bluetooth: false,
+            wifi_power_save: false,
+            screen_off_minutes: SCREEN_OFF_MINUTES,
+        }
+    }
 }
 
 impl Hardware {
     fn is_default(&self) -> bool {
         *self == Hardware::default()
     }
+}
+
+fn default_screen_off_minutes() -> i64 {
+    SCREEN_OFF_MINUTES
+}
+
+fn is_default_screen_off_minutes(minutes: &i64) -> bool {
+    *minutes == SCREEN_OFF_MINUTES
 }
 
 /// What this machine is.
@@ -374,6 +410,15 @@ impl Manifest {
                     .to_string(),
             );
         }
+        if !(0..=SCREEN_OFF_MINUTES_MAX).contains(&self.hardware.screen_off_minutes) {
+            problem(
+                "hardware.screen_off_minutes",
+                format!(
+                    "is {}, but it counts minutes from 1 to {SCREEN_OFF_MINUTES_MAX}. Use 0 to keep the screen on.",
+                    self.hardware.screen_off_minutes
+                ),
+            );
+        }
         if self.tailscale.is_some() && !self.modules.remote.contains(&Remote::Tailscale) {
             problem(
                 "tailscale",
@@ -658,6 +703,50 @@ locked = ["bootloader", "kernel"]
         );
         let no_wifi = format!("{no_wifi}\n[hardware]\nwifi_power_save = true\n");
         assert_eq!(problems(&no_wifi), ["hardware.wifi_power_save"]);
+    }
+
+    #[test]
+    fn screen_turns_off_after_ten_minutes_unless_told_otherwise() {
+        let m = Manifest::parse(AGENT_BOX).unwrap();
+        assert_eq!(m.hardware.screen_off_minutes, 10);
+        // A [hardware] table that does not mention it keeps the default.
+        let other = format!("{AGENT_BOX}\n[hardware]\nbluetooth = true\n");
+        let m = Manifest::parse(&other).unwrap();
+        assert_eq!(m.hardware.screen_off_minutes, 10);
+        assert!(!m.to_toml().contains("screen_off_minutes"));
+        for minutes in [0, 1, 25, 60] {
+            let set = format!("{AGENT_BOX}\n[hardware]\nscreen_off_minutes = {minutes}\n");
+            let m = Manifest::parse(&set).unwrap();
+            assert_eq!(m.hardware.screen_off_minutes, minutes);
+            assert!(
+                m.to_toml()
+                    .contains(&format!("screen_off_minutes = {minutes}\n"))
+            );
+            assert_eq!(Manifest::parse(&m.to_toml()).unwrap(), m);
+        }
+        // Writing the default out is fine too, and adds nothing.
+        let ten = format!("{AGENT_BOX}\n[hardware]\nscreen_off_minutes = 10\n");
+        assert!(
+            !Manifest::parse(&ten)
+                .unwrap()
+                .to_toml()
+                .contains("[hardware]")
+        );
+        for minutes in [-1, 61, 600] {
+            let bad = format!("{AGENT_BOX}\n[hardware]\nscreen_off_minutes = {minutes}\n");
+            assert_eq!(problems(&bad), ["hardware.screen_off_minutes"]);
+            let Err(err) = Manifest::parse(&bad) else {
+                panic!("{minutes} minutes should be refused");
+            };
+            let err = err.to_string();
+            assert!(
+                err.contains(&format!("is {minutes}, but it counts minutes from 1 to 60"))
+                    && err.contains("Use 0 to keep the screen on"),
+                "{err}"
+            );
+        }
+        let words = format!("{AGENT_BOX}\n[hardware]\nscreen_off_minutes = \"never\"\n");
+        assert!(matches!(Manifest::parse(&words), Err(Error::Syntax(_))));
     }
 
     #[test]

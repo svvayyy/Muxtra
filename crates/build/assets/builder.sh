@@ -1158,6 +1158,51 @@ if [ -n "$FAMILY" ]; then
   in_target systemctl disable bluetooth.service >/dev/null 2>&1 || true
 fi
 
+# The screen turns off after a while with no typing, and a key press turns
+# it back on (hardware.screen_off_minutes in muxtra.toml: 10 unless set, 0
+# keeps it on). A Mac that agents work on does not need its screen lit, and
+# a console that shows the same picture for hours wears the panel: on a
+# MacBookPro13,3 one left on for ten hours began to show doubled, jittering
+# text. Set from the running system, not on the kernel command line, so it
+# is the same for custom builds, ready-made images and updates, and is not
+# behind the kernel lock. Only ever a timeout: `setterm --blank force`
+# would make the screen ignore key presses.
+printf '%s\n' "$SCREEN_OFF_MINUTES" > "$TARGET/etc/muxtra/screen-off-minutes"
+chmod 0644 "$TARGET/etc/muxtra/screen-off-minutes"
+cat > "$TARGET/usr/lib/muxtra/screen-off" <<'EOF'
+#!/bin/sh
+# Sets how long the Mac's screen stays on with no typing. The minutes come
+# from /etc/muxtra/screen-off-minutes: 0 keeps the screen on, and a file
+# that is missing or does not hold 0 to 60 means the usual 10.
+# Never fails: a screen that stays on must not make a start look broken.
+minutes="$(cat /etc/muxtra/screen-off-minutes 2>/dev/null)" || minutes=""
+case "$minutes" in
+  [0-9]|[1-5][0-9]|60) ;;
+  *) minutes=10 ;;
+esac
+# No screen console (some virtual machines): nothing to set.
+[ -c /dev/tty1 ] || exit 0
+if ! TERM=linux setterm --blank "$minutes" >/dev/tty1; then
+  echo "Could not set when the screen turns off, so it stays as it was." >&2
+fi
+exit 0
+EOF
+chmod 0755 "$TARGET/usr/lib/muxtra/screen-off"
+cat > "$TARGET/etc/systemd/system/muxtra-screen-off.service" <<'EOF'
+[Unit]
+Description=Turn the screen off after a while with no typing
+After=muxtra-setup.service systemd-vconsole-setup.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/lib/muxtra/screen-off
+
+[Install]
+WantedBy=multi-user.target
+EOF
+in_target systemctl enable muxtra-screen-off.service >/dev/null
+
 # A note for the coding agents on the Mac, in the user's home: what this
 # system is, and what not to fight with.
 install -d "$TARGET/usr/share/muxtra"
@@ -1189,6 +1234,13 @@ works on Debian works here: use apt, systemd and the usual tools.
     /etc/ssh/sshd_config.d/ are ignored while SSH is locked; keys added to
     ~/.ssh/authorized_keys still work.
 - **Wi-Fi** is iwd (`iwctl`), with addresses from systemd-networkd.
+- **The screen turns off** after a while with no typing (10 minutes unless
+  the person's muxtra.toml says otherwise), and a key press turns it back
+  on. The Mac keeps running. /etc/muxtra/screen-off-minutes holds the
+  minutes (0 keeps the screen on), and
+  `sudo systemctl restart muxtra-screen-off` applies a change, until the
+  next update. Never run `setterm --blank force`: the screen then ignores
+  key presses.
 - **First start.** On a ready-made image, `sudo /usr/lib/muxtra/setup status`
   says whether the first start finished (drivers, coding agents).
 EOF
