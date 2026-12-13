@@ -15,6 +15,12 @@
 # software (as on Apple silicon), several times slower. Every timeout in
 # the tests is sized for tcg. MUXTRA_TEST_ACCEL=hvf|kvm|tcg picks one by
 # hand, for example tcg on an Intel Mac to time the slow path.
+#
+# Also checks the tests share (they call the script's own `vm` and `fail`):
+#
+#   vm_expect_wired_first   the virtual Mac's network cable has its default
+#                           routes at metric 100, so a cable comes before
+#                           Wi-Fi (600) on a real Mac
 
 vm_qemu_hint() {
   case "$(uname -s)/$(vm_host_arch)" in
@@ -71,6 +77,23 @@ vm_find_firmware() {
     echo "No UEFI firmware for QEMU found next to $(command -v qemu-system-x86_64). $(vm_qemu_hint)" >&2
     return 1
   fi
+}
+
+# Every default route (IPv4 from DHCP, IPv6 from QEMU's router
+# advertisements) is on the cable, at metric 100. Waits up to a minute for
+# both: a router advertisement can come a little after SSH answers.
+vm_expect_wired_first() {
+  local until=$((SECONDS + 60)) v4 v6 ok='NF && $1 == "default" { for (i = 1; i < NF; i++) if ($i == "metric") m = $(i + 1); if (m != 100) bad = 1; n++; m = "" } END { exit !(n && !bad) }'
+  while :; do
+    v4="$(vm 'ip -4 route show default' || true)"
+    v6="$(vm 'ip -6 route show default' || true)"
+    if awk "$ok" <<<"$v4" && awk "$ok" <<<"$v6"; then
+      printf 'Default routes on the cable, metric 100:\n%s\n%s\n' "$v4" "$v6"
+      return 0
+    fi
+    [ $SECONDS -lt $until ] || fail "The cable's default routes should have metric 100 (a cable before Wi-Fi). IPv4: ${v4:-none}. IPv6: ${v6:-none}."
+    sleep 3
+  done
 }
 
 if ! command -v qemu-system-x86_64 >/dev/null; then

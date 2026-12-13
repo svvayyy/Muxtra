@@ -28,6 +28,8 @@
 #      from the first start and after an update; and with "nothing", a lid
 #      that closes (a switch made through /dev/uinput, as a MacBook's lid
 #      looks to Linux) leaves the Mac running.
+#  11. a cable comes before Wi-Fi: the network cable's default routes
+#      (IPv4 and IPv6) have metric 100, from the first start.
 #
 #   [MUXTRA_TEST_KEY=~/.ssh/key] scripts/test-locks.sh path/to/build/<name>.img [ssh user]
 #
@@ -196,6 +198,7 @@ expect_held
 grep -qx ro <<<"$(vm 'findmnt -no OPTIONS /boot/efi' | tr ',' '\n')" || fail "/boot/efi is not mounted read-only."
 [ "$(held_kernels)" -ge 1 ] || fail "The kernel packages are not held."
 [ "$(vm 'systemctl is-system-running')" = running ] || { vm 'systemctl --failed --no-legend'; fail "Something failed to start."; }
+vm_expect_wired_first
 asked="$(screen_asked)"
 echo "The screen turns off after $asked s with no typing (0: never)."
 [ "$(screen_off)" = "$asked" ] || fail "The screen should turn off after $asked s with no typing, but Linux says $(screen_off) s."

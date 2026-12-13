@@ -173,6 +173,11 @@ grep -q "Boot partition: read-only" "$work/locks.txt" || fail "The boot partitio
 grep -q "SSH settings: unchangeable" "$work/locks.txt" || fail "The SSH settings are not locked."
 vm 'sudo -n lsattr -d /etc/muxtra/locked' | grep -q '^[^ ]*i' || fail "The lock list can be changed."
 
+say "A cable comes before Wi-Fi"
+vm_expect_wired_first
+[ "$(vm 'grep -c "^RouteMetric=600$" /etc/systemd/network/25-wireless.network')" = 2 ] \
+  || fail "Wi-Fi's routes (IPv4 and IPv6) should have metric 600, after the cable's."
+
 say "The screen turns off when the settings say"
 [ "$(vm 'cat /etc/muxtra/screen-off-minutes')" = 7 ] || fail "The screen-off time is not the one from the settings."
 [ "$(vm 'cat /sys/module/kernel/parameters/consoleblank')" = 420 ] \
