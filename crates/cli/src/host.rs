@@ -103,13 +103,25 @@ fn intel_mac_qemu_hint(has_macports: bool) -> String {
     )
 }
 
+/// An Intel Mac, not this Intel build of muxtra running through Rosetta on
+/// Apple silicon (where Homebrew is still the way to get QEMU).
+fn is_intel_mac() -> bool {
+    cfg!(target_os = "macos")
+        && Arch::host() == Arch::Amd64
+        && !Command::new("sysctl")
+            .args(["-n", "hw.optional.arm64"])
+            .stderr(Stdio::null())
+            .output()
+            .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "1")
+}
+
 /// Finds QEMU, or offers to install it with Homebrew (on Apple silicon
 /// and Linux; Intel Macs are pointed at MacPorts).
 pub fn ensure_qemu(arch: Arch, yes: bool) -> Result<Qemu, Failure> {
     if let Some(qemu) = find_qemu(arch) {
         return Ok(qemu);
     }
-    if cfg!(target_os = "macos") && Arch::host() == Arch::Amd64 {
+    if is_intel_mac() {
         return Err(Failure(intel_mac_qemu_hint(find_program("port").is_some())));
     }
     let Some(brew) = find_program("brew") else {
