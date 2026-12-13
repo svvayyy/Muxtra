@@ -132,6 +132,12 @@ pub fn probe_script(manifest: &Manifest) -> String {
              PATH=\"$PATH:/usr/sbin:/sbin\" modinfo -n thunderbolt_net >/dev/null 2>&1 && fact tb-driver yes\n",
         );
     }
+    // The default routes, as interface:metric (the kernel leaves out a
+    // metric of 0), lowest first is the one used.
+    s.push_str(
+        r#"fact routes "$(ip -4 route show default 2>/dev/null | awk '{d = ""; m = 0; for (i = 1; i < NF; i++) { if ($i == "dev") d = $(i + 1); if ($i == "metric") m = $(i + 1) } if (d != "") print d ":" m}' | paste -sd, -)""#,
+    );
+    s.push('\n');
     s.push_str("command -v node >/dev/null && fact node \"$(node --version)\"\n");
     if manifest.modules.remote.contains(&Remote::Tailscale) {
         s.push_str(
@@ -697,6 +703,9 @@ pub fn report(
             out.push(wifi_power_row(manifest, fact("wifi-ps")));
         }
     }
+    if let Some(row) = wired_first_row(fact("routes")) {
+        out.push(row);
+    }
     if manifest.hardware.bluetooth {
         out.push(if fact("bt-installed") != "yes" {
             Check::new(
@@ -771,6 +780,54 @@ pub fn report(
         );
     }
     out
+}
+
+/// Whether a cable wins over Wi-Fi, from the probe's `routes` fact
+/// (`interface:metric,...`, IPv4 default routes). Only when both a wired
+/// link (Ethernet or Thunderbolt) and Wi-Fi have one, so on a real Mac
+/// with both connected; a virtual Mac has no Wi-Fi.
+fn wired_first_row(routes: &str) -> Option<Check> {
+    let mut wired: Option<(u32, &str)> = None;
+    let mut wifi: Option<(u32, &str)> = None;
+    for route in routes.split(',') {
+        let Some((dev, metric)) = route.rsplit_once(':') else {
+            continue;
+        };
+        let Ok(metric) = metric.parse::<u32>() else {
+            continue;
+        };
+        let best = if dev.starts_with("wl") {
+            &mut wifi
+        } else if ["en", "eth", "thunderbolt"]
+            .iter()
+            .any(|p| dev.starts_with(p))
+        {
+            &mut wired
+        } else {
+            continue;
+        };
+        if best.is_none_or(|(m, _)| metric < m) {
+            *best = Some((metric, dev));
+        }
+    }
+    let ((wired_metric, wired_dev), (wifi_metric, wifi_dev)) = (wired?, wifi?);
+    Some(if wired_metric < wifi_metric {
+        Check::new(
+            "Network",
+            Status::Pass,
+            format!(
+                "wired first: traffic goes over the cable ({wired_dev}), Wi-Fi ({wifi_dev}) is the backup"
+            ),
+        )
+    } else {
+        Check::new(
+            "Network",
+            Status::Fail,
+            format!(
+                "traffic may go over Wi-Fi ({wifi_dev}) even with a cable connected ({wired_dev}). Systems built before this was fixed need `muxtra update`"
+            ),
+        )
+    })
 }
 
 /// When the screen turns off, against `hardware.screen_off_minutes`.
@@ -1509,6 +1566,60 @@ mod tests {
                 String::from_utf8_lossy(&out.stderr)
             );
         }
+    }
+
+    #[test]
+    fn routes_probe_reads_ip_route() {
+        // Run the probe line with a stand-in `ip` that prints what Linux
+        // does for a Mac with a cable and Wi-Fi (no metric means 0).
+        let script = probe_script(&Manifest::parse(AGENT).unwrap());
+        let line = script
+            .lines()
+            .find(|l| l.starts_with("fact routes "))
+            .expect("the probe reads the default routes");
+        let fake = format!(
+            "fact() {{ printf '%s\\t%s\\n' \"$1\" \"$2\"; }}\n\
+             ip() {{ printf '%s\\n' \
+             'default via 192.168.1.1 dev enp0s20u1 proto dhcp src 192.168.1.9 metric 100' \
+             'default via 192.168.1.1 dev wlan0 proto dhcp src 192.168.1.8 metric 600' \
+             'default via 10.0.0.1 dev eth1'; }}\n{line}\n"
+        );
+        let out = std::process::Command::new("bash")
+            .arg("-c")
+            .arg(&fake)
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "routes\tenp0s20u1:100,wlan0:600,eth1:0\n",
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn network_row_only_when_a_cable_and_wifi_are_both_up() {
+        let row = |routes: &str| wired_first_row(routes);
+        // A virtual Mac, or a Mac on only one of them: no row.
+        assert!(row("").is_none());
+        assert!(row("enp0s2:100").is_none());
+        assert!(row("wlan0:600").is_none());
+        assert!(row("tailscale0:0,wlan0:600").is_none());
+        let pass = row("enp0s20u1:100,wlan0:600").unwrap();
+        assert_eq!((pass.name.as_str(), pass.status), ("Network", Status::Pass));
+        assert!(pass.detail.contains("enp0s20u1"), "{}", pass.detail);
+        let tb = row("wlan0:600,thunderbolt0:200").unwrap();
+        assert_eq!(tb.status, Status::Pass);
+        // Before the fix: both 1024, and the kernel may pick Wi-Fi.
+        let same = row("enp0s20u1:1024,wlan0:1024").unwrap();
+        assert_eq!(same.status, Status::Fail);
+        assert!(same.detail.contains("muxtra update"), "{}", same.detail);
+        assert_eq!(row("eth0:700,wlan0:600").unwrap().status, Status::Fail);
+        // The lowest metric of each kind counts.
+        assert_eq!(
+            row("eth0:1024,wlan0:600,enp1s0:100").unwrap().status,
+            Status::Pass
+        );
     }
 
     #[test]
