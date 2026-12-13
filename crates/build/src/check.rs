@@ -89,6 +89,9 @@ pub fn probe_script(manifest: &Manifest) -> String {
          timeout 5 bash -c '</dev/tcp/deb.debian.org/443' 2>/dev/null && fact internet yes\n\
          ping -c 1 -W 2 127.0.0.1 >/dev/null 2>&1 && fact ping yes || fact ping no\n\
          [ -c /dev/tty1 ] && fact screen-off \"$(cat /sys/module/kernel/parameters/consoleblank 2>/dev/null)\"\n\
+         lid=''; for p in HandleLidSwitch HandleLidSwitchExternalPower HandleLidSwitchDocked; do \
+         v=$(timeout 5 busctl get-property org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager \"$p\" 2>/dev/null) || v='s \"?\"'; \
+         v=${v#s \\\"}; lid=\"$lid${v%\\\"},\"; done; fact lid \"${lid%,}\"\n\
          sudo -n true 2>/dev/null && fact sudo nopass || fact sudo pass\n",
     );
     for service in &manifest.boot.start {
@@ -653,6 +656,7 @@ pub fn report(
         },
     );
     out.push(screen_row(manifest, fact("screen-off")));
+    out.push(lid_row(manifest, fact("lid")));
 
     let network = &manifest.modules.network;
     if network.contains(&Network::Wifi) {
@@ -826,6 +830,98 @@ fn screen_row(manifest: &Manifest, seconds: &str) -> Check {
     }
 }
 
+/// What closing the lid does, against `hardware.sleep_on_lid_close`.
+/// `live` is what logind says right now, as
+/// `<HandleLidSwitch>,<HandleLidSwitchExternalPower>,<HandleLidSwitchDocked>`
+/// with `?` for one it did not answer. An empty second one means "the same
+/// as the first" (logind's own default).
+fn lid_row(manifest: &Manifest, live: &str) -> Check {
+    const NAME: &str = "Lid";
+    const SETTING: &str = "hardware.sleep_on_lid_close";
+    let parts: Vec<&str> = live.trim().split(',').map(str::trim).collect();
+    let [battery, power, docked] = parts[..] else {
+        return Check::new(
+            NAME,
+            Status::Untested,
+            "this system does not say what closing the lid does",
+        );
+    };
+    let power = if power.is_empty() { battery } else { power };
+    if [battery, power, docked]
+        .iter()
+        .any(|a| *a == "?" || a.is_empty())
+    {
+        return Check::new(
+            NAME,
+            Status::Untested,
+            "this system does not say what closing the lid does",
+        );
+    }
+    let does = |action: &str| match action {
+        "ignore" => "does nothing".to_string(),
+        "suspend" | "hybrid-sleep" | "suspend-then-hibernate" | "sleep" => {
+            "puts the Mac to sleep".to_string()
+        }
+        "hibernate" => "hibernates the Mac".to_string(),
+        "poweroff" | "halt" => "turns the Mac off".to_string(),
+        "reboot" | "kexec" | "soft-reboot" => "restarts the Mac".to_string(),
+        "lock" => "locks the screen".to_string(),
+        other => format!("does \"{other}\""),
+    };
+    if manifest.hardware.sleep_on_lid_close {
+        // Sleep on battery and plugged in; with another screen plugged in,
+        // nothing (logind's own default, and what Muxtra writes).
+        let odd = [
+            (battery, "suspend", ""),
+            (power, "suspend", " while it is plugged in"),
+            (docked, "ignore", " with another screen plugged in"),
+        ]
+        .into_iter()
+        .find(|(a, want, _)| a != want);
+        return match odd {
+            None => Check::new(
+                NAME,
+                Status::Pass,
+                format!("closing the lid puts the Mac to sleep, as muxtra.toml asks ({SETTING})"),
+            ),
+            Some((action, "suspend", when)) => Check::new(
+                NAME,
+                Status::Fail,
+                format!(
+                    "closing the lid {}{when}, but muxtra.toml asks for sleep ({SETTING}). `muxtra update` applies it",
+                    does(action)
+                ),
+            ),
+            Some((action, _, when)) => Check::new(
+                NAME,
+                Status::Fail,
+                format!(
+                    "closing the lid {}{when}, but muxtra.toml asks for sleep only without one ({SETTING}). `muxtra update` applies it",
+                    does(action)
+                ),
+            ),
+        };
+    }
+    let odd = [
+        (battery, ""),
+        (power, " while it is plugged in"),
+        (docked, " with another screen plugged in"),
+    ]
+    .into_iter()
+    .find(|(a, _)| *a != "ignore");
+    match odd {
+        None => Check::new(NAME, Status::Pass, "closing the lid does nothing"),
+        Some((action, when)) => Check::new(
+            NAME,
+            Status::Fail,
+            format!(
+                "closing the lid {}{when}, but muxtra.toml says it should do nothing ({SETTING}). `muxtra update` applies it",
+                does(action)
+            ),
+        ),
+    }
+}
+
 /// Wi-Fi power saving on a real Mac, against `hardware.wifi_power_save`.
 fn wifi_power_row(manifest: &Manifest, state: &str) -> Check {
     const NAME: &str = "Wi-Fi power saving";
@@ -906,7 +1002,7 @@ mod tests {
              parts\tmuxtra-efi,muxtra-root-a,muxtra-root-b,muxtra-home\nsudo\tnopass\nservice:ssh\tactive\nservice:tailscaled\tactive\nnode\tv26.13.1\n\
              tailscale\t1.104.7\ntailscale-state\tNeedsLogin\nmosh\tyes\npkg:git\tinstall ok installed\n\
              service:iwd\tactive\nwifi-networks\t1\ninternet\tyes\nping\tyes\nmemtotal\t1967\n\
-             screen-off\t600\n\
+             screen-off\t600\nlid\tignore,ignore,ignore\n\
              agent:claude-code\t2.1.331\nagent:codex\t0.172.0\nagent-in:codex\t1\n\
              lock-list\tbootloader,kernel,ssh\nlock-unlocked\t\nlock-esp\tro\nlock-record\tyes\n\
              lock-changed\t\nlock-changed-detail\t\nlock-ssh\theld\n",
@@ -954,6 +1050,7 @@ mod tests {
                 "Memory",
                 "Disk",
                 "Screen",
+                "Lid",
                 "Wi-Fi",
                 "Thunderbolt"
             ]
@@ -961,7 +1058,7 @@ mod tests {
         let t = tally(&checks);
         assert_eq!(
             (t.passed, t.failed, t.real_mac, t.unsupported),
-            (16, 0, 1, 1)
+            (17, 0, 1, 1)
         );
         let detail = |n: &str| checks.iter().find(|c| c.name == n).unwrap().detail.clone();
         assert_eq!(detail("Claude Code"), "2.1.331, not signed in yet");
@@ -1163,9 +1260,10 @@ mod tests {
         );
         assert!(row("Tailscale").detail.contains("muxtra tailscale login"));
         let t = tally(&checks);
-        assert_eq!((t.passed, t.failed, t.untested), (19, 0, 1));
+        assert_eq!((t.passed, t.failed, t.untested), (20, 0, 1));
         assert_eq!(row("Ping").status, Status::Pass);
         assert_eq!(row("Screen").status, Status::Pass);
+        assert_eq!(row("Lid").detail, "closing the lid does nothing");
         assert_eq!(row("Wi-Fi power saving").status, Status::Pass);
         // Not asked for, so no Bluetooth row.
         assert!(!checks.iter().any(|c| c.name == "Bluetooth"));
@@ -1275,6 +1373,141 @@ mod tests {
             for silent in [None, Some("")] {
                 assert_eq!(row(AGENT, silent, real).status, Status::Untested);
             }
+        }
+    }
+
+    #[test]
+    fn lid_row_compares_logind_with_muxtra_toml() {
+        let row = |text: &str, live: Option<&str>, real: bool| {
+            let (m, p) = setup(text);
+            let mut facts = if real { real_mac() } else { healthy() };
+            match live {
+                Some(s) => facts.insert("lid".into(), s.into()),
+                None => facts.remove("lid"),
+            };
+            let seen = if real { real_seen() } else { seen() };
+            report(&m, &p, &seen, &facts)
+                .into_iter()
+                .find(|c| c.name == "Lid")
+                .expect("every report has a Lid row")
+        };
+        let sleepy = format!("{AGENT}\n[hardware]\nsleep_on_lid_close = true\n");
+        for real in [false, true] {
+            let usual = row(AGENT, Some("ignore,ignore,ignore"), real);
+            assert_eq!(usual.status, Status::Pass);
+            assert_eq!(usual.detail, "closing the lid does nothing");
+            let asked = row(&sleepy, Some("suspend,suspend,ignore"), real);
+            assert_eq!(asked.status, Status::Pass);
+            assert_eq!(
+                asked.detail,
+                "closing the lid puts the Mac to sleep, as muxtra.toml asks (hardware.sleep_on_lid_close)"
+            );
+            // A system from before this setting: logind's own default, where
+            // an empty second value means the same as the first.
+            for old in ["suspend,,ignore", "suspend,suspend,ignore"] {
+                let old = row(AGENT, Some(old), real);
+                assert_eq!(old.status, Status::Fail);
+                assert_eq!(
+                    old.detail,
+                    "closing the lid puts the Mac to sleep, but muxtra.toml says it should do nothing (hardware.sleep_on_lid_close). `muxtra update` applies it"
+                );
+            }
+            assert_eq!(
+                row(&sleepy, Some("suspend,,ignore"), real).status,
+                Status::Pass
+            );
+            let plugged = row(AGENT, Some("ignore,suspend,ignore"), real);
+            assert_eq!(plugged.status, Status::Fail);
+            assert!(
+                plugged.detail.starts_with(
+                    "closing the lid puts the Mac to sleep while it is plugged in, but"
+                )
+            );
+            let docked = row(AGENT, Some("ignore,ignore,poweroff"), real);
+            assert_eq!(docked.status, Status::Fail);
+            assert!(docked.detail.starts_with(
+                "closing the lid turns the Mac off with another screen plugged in, but"
+            ));
+            let changed = row(&sleepy, Some("ignore,ignore,ignore"), real);
+            assert_eq!(changed.status, Status::Fail);
+            assert_eq!(
+                changed.detail,
+                "closing the lid does nothing, but muxtra.toml asks for sleep (hardware.sleep_on_lid_close). `muxtra update` applies it"
+            );
+            let half = row(&sleepy, Some("suspend,ignore,ignore"), real);
+            assert_eq!(half.status, Status::Fail);
+            assert!(half.detail.contains("does nothing while it is plugged in"));
+            // With another screen plugged in, sleep is not asked for either.
+            let docked_off = row(&sleepy, Some("suspend,suspend,poweroff"), real);
+            assert_eq!(docked_off.status, Status::Fail);
+            assert_eq!(
+                docked_off.detail,
+                "closing the lid turns the Mac off with another screen plugged in, but muxtra.toml asks for sleep only without one (hardware.sleep_on_lid_close). `muxtra update` applies it"
+            );
+            assert_eq!(
+                row(&sleepy, Some("suspend,suspend,suspend"), real).status,
+                Status::Fail
+            );
+            // A logind that does not answer is not a failure.
+            for silent in [
+                None,
+                Some(""),
+                Some("?,?,?"),
+                Some("ignore,ignore"),
+                Some("ignore,?,ignore"),
+            ] {
+                assert_eq!(
+                    row(AGENT, silent, real).status,
+                    Status::Untested,
+                    "{silent:?}"
+                );
+            }
+        }
+        let script = probe_script(&Manifest::parse(AGENT).unwrap());
+        for p in [
+            "HandleLidSwitch ",
+            "HandleLidSwitchExternalPower ",
+            "HandleLidSwitchDocked;",
+        ] {
+            assert!(script.contains(p), "{p}");
+        }
+    }
+
+    #[test]
+    fn lid_probe_reads_logind_answers() {
+        // The probe line turns busctl's `s "ignore"` into `ignore`, and a
+        // property it cannot read into `?`. Run it with a stand-in busctl.
+        let script = probe_script(&Manifest::parse(AGENT).unwrap());
+        let line = script
+            .lines()
+            .skip_while(|l| !l.starts_with("lid=''"))
+            .take_while(|l| !l.starts_with("sudo -n true"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(line.contains("fact lid"), "{line}");
+        for (answers, want) in [
+            ("ignore ignore ignore", "ignore,ignore,ignore"),
+            ("suspend - ignore", "suspend,,ignore"),
+            ("suspend x ignore", "suspend,?,ignore"),
+        ] {
+            let fake = format!(
+                "fact() {{ printf '%s\\t%s\\n' \"$1\" \"$2\"; }}\n\
+                 timeout() {{ shift; \"$@\"; }}\n\
+                 set -- {answers}; a=$1 b=$2 c=$3\n\
+                 busctl() {{ case \"$5\" in HandleLidSwitch) v=$a;; HandleLidSwitchExternalPower) v=$b;; *) v=$c;; esac; \
+                 case $v in x) return 1;; -) echo 's \"\"';; *) echo \"s \\\"$v\\\"\";; esac; }}\n{line}\n"
+            );
+            let out = std::process::Command::new("bash")
+                .arg("-c")
+                .arg(&fake)
+                .output()
+                .unwrap();
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout),
+                format!("lid\t{want}\n"),
+                "{answers}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
         }
     }
 
