@@ -53,7 +53,13 @@ pub struct Qemu {
     pub share: PathBuf,
 }
 
-const SEARCH_DIRS: &[&str] = &["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"];
+/// Homebrew on Apple silicon, MacPorts, then the usual places.
+const SEARCH_DIRS: &[&str] = &[
+    "/opt/homebrew/bin",
+    "/opt/local/bin",
+    "/usr/local/bin",
+    "/usr/bin",
+];
 
 fn find_program(name: &str) -> Option<PathBuf> {
     let from_path = std::env::var_os("PATH")
@@ -82,10 +88,29 @@ fn find_qemu(arch: Arch) -> Option<Qemu> {
     })
 }
 
-/// Finds QEMU, or offers to install it with Homebrew.
+/// What to tell someone on an Intel Mac who has no QEMU. Homebrew no longer
+/// supports Intel Macs, so they get it from MacPorts. Muxtra does not run
+/// MacPorts itself: it needs the administrator password.
+fn intel_mac_qemu_hint(has_macports: bool) -> String {
+    let first = if has_macports {
+        ""
+    } else {
+        "Install MacPorts from https://www.macports.org/install.php, then "
+    };
+    let run = if has_macports { "Run" } else { "run" };
+    format!(
+        "Muxtra needs QEMU, the free virtual machine program. On an Intel Mac it comes from MacPorts (Homebrew no longer supports Intel Macs). {first}{run} `sudo port install qemu`, then try again."
+    )
+}
+
+/// Finds QEMU, or offers to install it with Homebrew (on Apple silicon
+/// and Linux; Intel Macs are pointed at MacPorts).
 pub fn ensure_qemu(arch: Arch, yes: bool) -> Result<Qemu, Failure> {
     if let Some(qemu) = find_qemu(arch) {
         return Ok(qemu);
+    }
+    if cfg!(target_os = "macos") && Arch::host() == Arch::Amd64 {
+        return Err(Failure(intel_mac_qemu_hint(find_program("port").is_some())));
     }
     let Some(brew) = find_program("brew") else {
         return Err(Failure(
@@ -396,6 +421,21 @@ mod tests {
             sha512_file(&path).unwrap(),
             "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"
         );
+    }
+
+    #[test]
+    fn intel_macs_are_pointed_at_macports() {
+        for has_macports in [false, true] {
+            let hint = intel_mac_qemu_hint(has_macports);
+            assert!(hint.contains("`sudo port install qemu`"), "{hint}");
+            assert!(!hint.contains("brew install"), "{hint}");
+            assert_eq!(
+                hint.contains("https://www.macports.org/install.php"),
+                !has_macports,
+                "{hint}"
+            );
+        }
+        assert!(SEARCH_DIRS.contains(&"/opt/local/bin"));
     }
 
     #[test]
