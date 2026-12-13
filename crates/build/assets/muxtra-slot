@@ -743,8 +743,8 @@ cmd_refresh() {
 # muxtra-setup-handoff 2
 # The number goes up only when a first start could not do without a line
 # that older handoffs lack (nobody could sign in, say). A line that has a
-# safe value when it is missing, like screen-off-minutes (10), is simply
-# added and the number stays.
+# safe value when it is missing, like screen-off-minutes (10) or
+# sleep-on-lid-close (no), is simply added and the number stays.
 #
 # An update can be a ready-made image (no user, keys or name of its own;
 # /etc/muxtra/family). Its first start sets it up from a settings file
@@ -754,7 +754,7 @@ cmd_refresh() {
 # model's kernel options are copied straight into the new root.
 ready_made() { [ -e "$1/etc/muxtra/family" ] && [ ! -e "$1/var/lib/muxtra/setup/early-done" ]; }
 setup_for_ready_made() {
-  local new="$1" user="" hash="" key a word args=() newline screen
+  local new="$1" user="" hash="" key a word args=() newline screen lid
   user="$(cat /etc/muxtra/user 2>/dev/null)" || user=""
   if [ -z "$user" ]; then
     for word in $(getent group sudo | cut -d: -f4 | tr ',' ' '); do
@@ -809,6 +809,11 @@ setup_for_ready_made() {
     screen="$(cat /etc/muxtra/screen-off-minutes 2>/dev/null)" || screen=""
     [[ "$screen" =~ ^([0-9]|[1-5][0-9]|60)$ ]] || screen=10
     echo "screen-off-minutes $screen"
+    # Sleep only when this system asks for it. A system from before this
+    # setting slept by logind's own default; it now does nothing.
+    lid=no
+    grep -qx 'HandleLidSwitch=suspend' /etc/systemd/logind.conf.d/muxtra-lid.conf 2>/dev/null && lid=yes
+    echo "sleep-on-lid-close $lid"
     # Broadcom's wl only matters (and only gates the update) with Wi-Fi on.
     echo "wl $(systemctl -q is-enabled iwd.service 2>/dev/null && find "/lib/modules/$(uname -r)" -name 'wl.ko*' 2>/dev/null | grep -q . && echo yes || echo no)"
     echo "end"

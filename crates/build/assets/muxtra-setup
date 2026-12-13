@@ -102,6 +102,8 @@ NAME="" USER_NAME="" PASSWORD_HASH="" SUDO_PASSWORD=no TAILSCALE_SERVER="" KERNE
 LOCKED="" SSH=no ETHERNET=no THUNDERBOLT=no WIFI_ON=no BLUETOOTH=no WIFI_POWER_SAVE=no WL=no
 # Settings written before this one existed do not have it: the usual 10.
 SCREEN_OFF_MINUTES=10
+# Nor this one: closing the lid then does nothing.
+SLEEP_ON_LID_CLOSE=no
 KEYS=() LOGIN_KEYS=() WIFI=() AGENTS=() TOOLS=() START=()
 
 valid_or_die() { [[ "$2" =~ $3 ]] || die "The settings file has a bad $1 line, so nothing was set up from it."; }
@@ -161,6 +163,7 @@ read_settings() {
     wifi-power-save) yes_no wifi-power-save "$value"; WIFI_POWER_SAVE="$value" ;;
     screen-off-minutes)
       valid_or_die screen-off-minutes "$value" '^([0-9]|[1-5][0-9]|60)$'; SCREEN_OFF_MINUTES="$value" ;;
+    sleep-on-lid-close) yes_no sleep-on-lid-close "$value"; SLEEP_ON_LID_CLOSE="$value" ;;
     wl) yes_no wl "$value"; WL="$value" ;;
     *) ;;
     esac
@@ -388,6 +391,40 @@ step_screen() {
   return 0
 }
 
+# What closing the lid does: nothing, unless the settings ask for sleep.
+# The image comes with "nothing", which logind read when it started; when
+# this changes it, logind is asked to read it again. Never fails, like the
+# screen: an update must not go back over the lid.
+step_lid() {
+  local dir=/etc/systemd/logind.conf.d lid=ignore words="does nothing" file want
+  file="$dir/muxtra-lid.conf"
+  if [ "$SLEEP_ON_LID_CLOSE" = yes ]; then lid=suspend words="puts the Mac to sleep"; fi
+  want="$(printf '%s\n' \
+    "# Muxtra: closing the lid $words (hardware.sleep_on_lid_close in muxtra.toml)." \
+    "[Login]" \
+    "HandleLidSwitch=$lid" \
+    "HandleLidSwitchExternalPower=$lid" \
+    "HandleLidSwitchDocked=ignore")"
+  [ "$(cat "$file" 2>/dev/null)" = "$want" ] && return 0
+  if ! { install -d "$dir" && printf '%s\n' "$want" >"$file.new" && chmod 0644 "$file.new" && mv -f "$file.new" "$file"; }; then
+    echo "muxtra-setup: could not save what closing the lid does, so it does what this image came with." >&2
+    rm -f "$file.new" || true
+    return 0
+  fi
+  # A logind that is still starting may have read the old file, and a
+  # reload asked for meanwhile is swallowed by the start: wait it out.
+  local i
+  for i in $(seq 1 30); do
+    case "$(systemctl is-active systemd-logind.service 2>/dev/null)" in
+      activating|reloading) sleep 1 ;;
+      *) break ;;
+    esac
+  done
+  systemctl try-reload-or-restart systemd-logind.service >/dev/null 2>&1 \
+    || echo "muxtra-setup: logind did not take the new lid setting; it does at the next start." >&2
+  return 0
+}
+
 step_network() {
   if [ "$ETHERNET" = no ]; then rm -f /etc/systemd/network/20-ethernet.network; fi
   if [ "$THUNDERBOLT" = no ]; then rm -f /etc/systemd/network/30-thunderbolt.network; fi
@@ -491,6 +528,7 @@ early() {
   run_step wifi "Could not save the Wi-Fi networks." step_wifi
   run_step network "Could not set up the network." step_network
   run_step screen "Could not save when the screen turns off." step_screen
+  run_step lid "Could not save what closing the lid does." step_lid
   run_step services "Could not turn on the services in the settings." step_services
   run_step kernel-args "Could not save this Mac's kernel options." step_kernel_args
   run_step firmware "Could not install Apple's Wi-Fi firmware from macOS." step_firmware

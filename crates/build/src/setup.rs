@@ -131,6 +131,9 @@ pub struct Settings {
     /// Settings written before this existed do not say: then it is
     /// [`muxtra_manifest::SCREEN_OFF_MINUTES`].
     pub screen_off_minutes: u8,
+    /// Closing the lid puts the Mac to sleep. Settings written before
+    /// this existed do not say: then closing the lid does nothing.
+    pub sleep_on_lid_close: bool,
     /// Build Broadcom's wl Wi-Fi driver on the Mac at the first start.
     pub wl: bool,
 }
@@ -161,6 +164,7 @@ impl Default for Settings {
             bluetooth: false,
             wifi_power_save: false,
             screen_off_minutes: SCREEN_OFF_DEFAULT,
+            sleep_on_lid_close: false,
             wl: false,
         }
     }
@@ -373,6 +377,7 @@ pub fn from_manifest(
                     manifest.hardware.screen_off_minutes
                 ))
             })?,
+        sleep_on_lid_close: manifest.hardware.sleep_on_lid_close,
         // Only with Wi-Fi on: without it, the driver is not needed and must
         // not hold up the first start.
         wl: wifi_on && hardware::packages(model).contains(&"broadcom-sta-dkms"),
@@ -444,6 +449,7 @@ pub fn render(s: &Settings) -> String {
     line("bluetooth", yes(s.bluetooth));
     line("wifi-power-save", yes(s.wifi_power_save));
     line("screen-off-minutes", &s.screen_off_minutes.to_string());
+    line("sleep-on-lid-close", yes(s.sleep_on_lid_close));
     line("wl", yes(s.wl));
     out.push_str("end\n");
     out
@@ -505,6 +511,7 @@ pub fn parse(text: &str) -> Result<Settings, String> {
             "bluetooth" => s.bluetooth = flag(v)?,
             "wifi-power-save" => s.wifi_power_save = flag(v)?,
             "screen-off-minutes" => s.screen_off_minutes = screen_minutes(v)?,
+            "sleep-on-lid-close" => s.sleep_on_lid_close = flag(v)?,
             "wl" => s.wl = flag(v)?,
             _ => {}
         }
@@ -750,7 +757,7 @@ mod tests {
         assert!(!s.wl);
         let text = render(&s);
         assert!(text.starts_with("muxtra-setup 1\nfamily intel\nname agent-box\n"));
-        assert!(text.ends_with("screen-off-minutes 10\nwl no\nend\n"));
+        assert!(text.ends_with("screen-off-minutes 10\nsleep-on-lid-close no\nwl no\nend\n"));
         // The Wi-Fi password never appears; only the derived key does.
         assert!(text.contains("wifi "));
         assert_eq!(parse(&text).unwrap(), s);
@@ -820,6 +827,56 @@ mod tests {
         assert!(SETUP_SH.contains(&format!("\"$value\" '{pattern}'")));
         assert!(crate::MUXTRA_SLOT.contains(&format!("=~ {pattern} ]] || screen=10")));
         assert!(SETUP_SH.contains("\nSCREEN_OFF_MINUTES=10\n"));
+    }
+
+    #[test]
+    fn sleep_on_lid_close_comes_through() {
+        let usual = from_manifest(&manifest(AGENT), &inputs(), Family::Intel).unwrap();
+        assert!(!usual.sleep_on_lid_close);
+        let text = render(&usual);
+        assert!(text.contains("\nsleep-on-lid-close no\n"));
+        assert_eq!(parse(&text).unwrap(), usual);
+        let sleepy = manifest(&format!("{AGENT}\n[hardware]\nsleep_on_lid_close = true\n"));
+        let s = from_manifest(&sleepy, &inputs(), Family::Intel).unwrap();
+        assert!(s.sleep_on_lid_close);
+        let on = render(&s);
+        assert!(on.contains("\nsleep-on-lid-close yes\n"));
+        assert_eq!(parse(&on).unwrap(), s);
+        // Settings from before this existed (an older installer, or an
+        // older Muxtra handing over to an update) do not have the line:
+        // closing the lid then does nothing.
+        let old = on.replace("sleep-on-lid-close yes\n", "");
+        assert!(!old.contains("lid"));
+        assert!(!parse(&old).unwrap().sleep_on_lid_close);
+        assert!(!Settings::default().sleep_on_lid_close);
+        // Only yes or no, as the first start reads it.
+        for bad in ["true", "1", "", "Yes", "yes no"] {
+            let broken = on.replace(
+                "sleep-on-lid-close yes\n",
+                &format!("sleep-on-lid-close {bad}\n"),
+            );
+            assert!(parse(&broken).is_err(), "{bad:?}");
+        }
+        // The first start starts from "no", and an update's handoff only
+        // says yes when the running system asks for sleep.
+        assert!(SETUP_SH.contains("\nSLEEP_ON_LID_CLOSE=no\n"));
+        assert!(crate::MUXTRA_SLOT.contains("echo \"sleep-on-lid-close $lid\""));
+        assert!(crate::MUXTRA_SLOT.contains(
+            "grep -qx 'HandleLidSwitch=suspend' /etc/systemd/logind.conf.d/muxtra-lid.conf"
+        ));
+        // A custom build and a ready-made image's first start write the
+        // same logind drop-in.
+        for script in [SETUP_SH, crate::BUILDER_SH] {
+            assert!(script.contains("/etc/systemd/logind.conf.d"));
+            assert!(script.contains("muxtra-lid.conf"));
+            for line in [
+                "HandleLidSwitch=$lid",
+                "HandleLidSwitchExternalPower=$lid",
+                "HandleLidSwitchDocked=ignore",
+            ] {
+                assert!(script.contains(line), "{line}");
+            }
+        }
     }
 
     #[test]
@@ -933,6 +990,7 @@ mod tests {
             "bluetooth",
             "wifi-power-save",
             "screen-off-minutes",
+            "sleep-on-lid-close",
             "wl",
         ] {
             assert!(
