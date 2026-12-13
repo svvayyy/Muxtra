@@ -311,6 +311,10 @@ fn plan_with(
         "SCREEN_OFF_MINUTES",
         &manifest.hardware.screen_off_minutes.to_string(),
     );
+    var(
+        "SLEEP_ON_LID_CLOSE",
+        flag(manifest.hardware.sleep_on_lid_close),
+    );
     var("MODULE_LABEL", &modules_label);
     config.push_str(&format!("SSH_KEYS=({})\n", quote_list(&inputs.ssh_keys)));
     config.push_str(&format!("START=({})\n", quote_list(&start)));
@@ -887,6 +891,7 @@ mod tests {
             "WITH_BLUETOOTH",
             "WIFI_POWER_SAVE",
             "SCREEN_OFF_MINUTES",
+            "SLEEP_ON_LID_CLOSE",
         ] {
             assert!(
                 BUILDER_SH.contains(&format!("${var}"))
@@ -936,6 +941,19 @@ mod country_tests {
                     .contains(&format!("SCREEN_OFF_MINUTES='{minutes}'\n"))
             );
         }
+        // Closing the lid does nothing unless muxtra.toml asks for sleep.
+        assert!(p.config_sh.contains("SLEEP_ON_LID_CLOSE='0'\n"));
+        let sleepy = Manifest::parse(&format!(
+            "{}\n[hardware]\nsleep_on_lid_close = true\n",
+            include_str!("../../../starters/agent.toml")
+        ))
+        .unwrap();
+        assert!(
+            plan(&sleepy, &inputs)
+                .unwrap()
+                .config_sh
+                .contains("SLEEP_ON_LID_CLOSE='1'\n")
+        );
         let on = Manifest::parse(&format!(
             "{}\n[hardware]\nbluetooth = true\nwifi_power_save = true\n",
             include_str!("../../../starters/agent.toml")

@@ -1203,6 +1203,28 @@ WantedBy=multi-user.target
 EOF
 in_target systemctl enable muxtra-screen-off.service >/dev/null
 
+# Closing the lid does nothing (hardware.sleep_on_lid_close in muxtra.toml
+# turns sleep on). logind's own default puts a MacBook to sleep when its
+# lid closes, and a sleeping Mac stops everything on it, agents and SSH
+# included, until the lid opens again. Only the lid: the power button and
+# `systemctl suspend` still work. A logind drop-in, in place before logind
+# first starts, so it is the same for custom builds and updates; a ready-
+# made image's first start rewrites it from its settings.
+install -d "$TARGET/etc/systemd/logind.conf.d"
+if [ "$SLEEP_ON_LID_CLOSE" = 1 ]; then
+  lid=suspend lid_words="puts the Mac to sleep"
+else
+  lid=ignore lid_words="does nothing"
+fi
+cat > "$TARGET/etc/systemd/logind.conf.d/muxtra-lid.conf" <<EOF
+# Muxtra: closing the lid $lid_words (hardware.sleep_on_lid_close in muxtra.toml).
+[Login]
+HandleLidSwitch=$lid
+HandleLidSwitchExternalPower=$lid
+HandleLidSwitchDocked=ignore
+EOF
+chmod 0644 "$TARGET/etc/systemd/logind.conf.d/muxtra-lid.conf"
+
 # A note for the coding agents on the Mac, in the user's home: what this
 # system is, and what not to fight with.
 install -d "$TARGET/usr/share/muxtra"
@@ -1241,6 +1263,10 @@ works on Debian works here: use apt, systemd and the usual tools.
   `sudo systemctl restart muxtra-screen-off` applies a change, until the
   next update. Never run `setterm --blank force`: the screen then ignores
   key presses.
+- **Closing the lid does nothing** (unless the person's muxtra.toml asks
+  for sleep): the Mac keeps running with its lid shut. The setting is in
+  /etc/systemd/logind.conf.d/muxtra-lid.conf. Do not put the Mac to sleep
+  (`systemctl suspend`): nothing on it runs until someone wakes it.
 - **First start.** On a ready-made image, `sudo /usr/lib/muxtra/setup status`
   says whether the first start finished (drivers, coding agents).
 EOF

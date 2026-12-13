@@ -28,8 +28,9 @@ pub struct Manifest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tailscale: Option<Tailscale>,
     /// Optional settings for the Mac's own hardware. Left out, Bluetooth
-    /// and Wi-Fi power saving are off, and the screen turns off after
-    /// [`SCREEN_OFF_MINUTES`] minutes with no typing.
+    /// and Wi-Fi power saving are off, the screen turns off after
+    /// [`SCREEN_OFF_MINUTES`] minutes with no typing, and closing the lid
+    /// does not put the Mac to sleep.
     #[serde(default, skip_serializing_if = "Hardware::is_default")]
     pub hardware: Hardware,
 }
@@ -63,6 +64,11 @@ pub struct Hardware {
         skip_serializing_if = "is_default_screen_off_minutes"
     )]
     pub screen_off_minutes: i64,
+    /// Closing the lid puts the Mac to sleep. Off by default: a sleeping
+    /// Mac stops everything on it (agents, SSH, updates) until the lid is
+    /// opened again, so an agent box keeps running with its lid closed.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub sleep_on_lid_close: bool,
 }
 
 impl Default for Hardware {
@@ -71,6 +77,7 @@ impl Default for Hardware {
             bluetooth: false,
             wifi_power_save: false,
             screen_off_minutes: SCREEN_OFF_MINUTES,
+            sleep_on_lid_close: false,
         }
     }
 }
@@ -747,6 +754,39 @@ locked = ["bootloader", "kernel"]
         }
         let words = format!("{AGENT_BOX}\n[hardware]\nscreen_off_minutes = \"never\"\n");
         assert!(matches!(Manifest::parse(&words), Err(Error::Syntax(_))));
+    }
+
+    #[test]
+    fn closing_the_lid_does_nothing_unless_asked() {
+        let m = Manifest::parse(AGENT_BOX).unwrap();
+        assert!(!m.hardware.sleep_on_lid_close);
+        // A [hardware] table that does not mention it keeps the default.
+        let other = format!("{AGENT_BOX}\n[hardware]\nbluetooth = true\n");
+        let m = Manifest::parse(&other).unwrap();
+        assert!(!m.hardware.sleep_on_lid_close);
+        assert!(!m.to_toml().contains("sleep_on_lid_close"));
+        let on = format!("{AGENT_BOX}\n[hardware]\nsleep_on_lid_close = true\n");
+        let m = Manifest::parse(&on).unwrap();
+        assert!(m.hardware.sleep_on_lid_close);
+        assert!(m.to_toml().contains("sleep_on_lid_close = true\n"));
+        assert_eq!(Manifest::parse(&m.to_toml()).unwrap(), m);
+        // Writing the default out is fine too, and adds nothing.
+        let off = format!("{AGENT_BOX}\n[hardware]\nsleep_on_lid_close = false\n");
+        let m = Manifest::parse(&off).unwrap();
+        assert!(!m.hardware.sleep_on_lid_close);
+        assert!(!m.to_toml().contains("[hardware]"));
+        // It is a yes or no, not a word, and a typo is caught.
+        for bad in [
+            "sleep_on_lid_close = \"yes\"",
+            "sleep_on_lid_close = 1",
+            "sleep_on_lid = true",
+        ] {
+            let bad = format!("{AGENT_BOX}\n[hardware]\n{bad}\n");
+            assert!(
+                matches!(Manifest::parse(&bad), Err(Error::Syntax(_))),
+                "{bad}"
+            );
+        }
     }
 
     #[test]
