@@ -14,15 +14,16 @@
 #
 # Make the image with `muxtra image build --family intel --out <path>`.
 # Without MUXTRA_TEST_KEY a throwaway key is made. Needs QEMU, and the
-# internet (Claude Code is downloaded at the first start). Uses KVM when
-# /dev/kvm is there (Linux), else emulation (about 10 minutes on Apple
-# Silicon).
+# internet (Claude Code is downloaded at the first start). Uses the
+# processor's own virtualization on an Intel Mac (hvf) or Linux (kvm), else
+# emulation (about 10 minutes on Apple Silicon); see vm-common.sh.
 
 set -euo pipefail
 
 image="${1:?Usage: scripts/test-first-start.sh path/to/ready-made.img}"
 here="$(cd "$(dirname "$0")/.." && pwd)"
 muxtra="${MUXTRA:-$here/target/release/muxtra}"
+. "$(dirname "$0")/vm-common.sh"
 work="$(mktemp -d "${TMPDIR:-/tmp}/muxtra-first.XXXXXX")"
 serial_console="type=11,value=io.systemd.boot.kernel-cmdline-extra=console=ttyS0,,115200"
 port=$((20000 + RANDOM % 20000))
@@ -39,17 +40,7 @@ trap cleanup EXIT
 
 [ -x "$muxtra" ] || { echo "No muxtra at $muxtra. Run cargo build --release, or set MUXTRA." >&2; exit 1; }
 
-# UEFI firmware: Homebrew's QEMU, or Debian/Ubuntu's ovmf package.
-qemu_share="$(dirname "$(command -v qemu-system-x86_64)")/../share/qemu"
-if [ -f "$qemu_share/edk2-x86_64-code.fd" ]; then
-  code="$qemu_share/edk2-x86_64-code.fd" vars="$qemu_share/edk2-i386-vars.fd"
-elif [ -f /usr/share/OVMF/OVMF_CODE_4M.fd ]; then
-  code=/usr/share/OVMF/OVMF_CODE_4M.fd vars=/usr/share/OVMF/OVMF_VARS_4M.fd
-else
-  echo "No UEFI firmware for QEMU found (install QEMU, or the ovmf package)." >&2
-  exit 1
-fi
-if [ -w /dev/kvm ]; then accel=(-accel kvm -cpu host); wait_s=300; else accel=(-accel tcg -cpu max); wait_s=900; fi
+if [ "$vm_accel_name" = tcg ]; then wait_s=900; else wait_s=300; fi
 
 key="${MUXTRA_TEST_KEY:-}"
 if [ -z "$key" ]; then
@@ -95,8 +86,8 @@ grep -qx 'sleep-on-lid-close yes' "$work/settings" || fail "The settings do not 
 
 start() {
   : >"$work/console.log"
-  qemu-system-x86_64 -machine q35 "${accel[@]}" -smp 4 -m 2048 \
-    -drive "if=pflash,format=raw,readonly=on,file=$code" \
+  qemu-system-x86_64 -machine q35 "${vm_accel[@]}" -smp 4 -m 2048 \
+    -drive "if=pflash,format=raw,readonly=on,file=$vm_code" \
     -drive "if=pflash,format=raw,file=$work/vars.fd" \
     -drive "if=virtio,file=$work/disk.img,format=raw" \
     -nic "user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:$port-:22" \
@@ -146,7 +137,7 @@ stop() {
   wait "$qemu_pid" 2>/dev/null || true
   qemu_pid=""
 }
-cp "$vars" "$work/vars.fd"
+cp "$vm_vars" "$work/vars.fd"
 
 say "First start"
 started=$SECONDS

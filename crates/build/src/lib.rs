@@ -859,6 +859,59 @@ mod tests {
     }
 
     #[test]
+    fn vm_tests_pick_the_accelerator_in_one_place() {
+        // Every test script gets QEMU's accelerator and firmware from
+        // vm-common.sh: hvf on an Intel Mac, kvm on Linux, tcg on Apple
+        // silicon. A script that names one itself would emulate an Intel
+        // processor on an Intel Mac, or try hvf where there is none.
+        for (name, script) in [
+            (
+                "rollback",
+                include_str!("../../../scripts/test-rollback.sh"),
+            ),
+            (
+                "startup-disk",
+                include_str!("../../../scripts/test-startup-disk.sh"),
+            ),
+            (
+                "two-drives",
+                include_str!("../../../scripts/test-two-drives.sh"),
+            ),
+            (
+                "unnamed-install",
+                include_str!("../../../scripts/test-unnamed-install.sh"),
+            ),
+            (
+                "whole-drive",
+                include_str!("../../../scripts/test-whole-drive.sh"),
+            ),
+            ("locks", include_str!("../../../scripts/test-locks.sh")),
+            (
+                "first-start",
+                include_str!("../../../scripts/test-first-start.sh"),
+            ),
+            ("all-vm", include_str!("../../../scripts/test-all-vm.sh")),
+        ] {
+            assert!(script.contains("/vm-common.sh\""), "test-{name}.sh");
+            for line in script.lines().filter(|l| l.contains("qemu-system-x86_64 ")) {
+                assert!(
+                    line.contains("\"${vm_accel[@]}\"") && !line.contains("-accel "),
+                    "test-{name}.sh: {line}"
+                );
+            }
+            assert!(!script.contains("edk2-"), "test-{name}.sh");
+        }
+        let common = include_str!("../../../scripts/vm-common.sh");
+        for want in [
+            "hvf | kvm) vm_accel=(-accel \"$want\" -cpu host)",
+            "tcg) vm_accel=(-accel tcg -cpu max)",
+            "sudo port install qemu",
+        ] {
+            assert!(common.contains(want), "{want}");
+        }
+    }
+
+    #[test]
     fn builder_script_markers_match_the_reader() {
         // The CLI reads these markers. Changing them in one place breaks the other.
         assert!(BUILDER_SH.contains("echo \"MUXTRA-STEP $1/$TOTAL_STEPS $2\""));

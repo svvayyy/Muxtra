@@ -11,14 +11,14 @@
 #   3. installs an update where SSH does not start and checks the same,
 #   4. installs a good update into slot A again.
 # Takes 15 to 30 minutes on Apple Silicon, where Intel is emulated.
-# Needs QEMU (brew install qemu) and an SSH key the image accepts.
+# Needs QEMU (see vm-common.sh) and an SSH key the image accepts.
 
 set -euo pipefail
 
 image="${1:?Usage: scripts/test-rollback.sh path/to/image.img [ssh user]}"
 user="${2:-me}"
+. "$(dirname "$0")/vm-common.sh"
 work="$(mktemp -d "${TMPDIR:-/tmp}/muxtra-rollback.XXXXXX")"
-qemu_share="$(dirname "$(command -v qemu-system-x86_64)")/../share/qemu"
 # Images have no serial console (on a real Mac that UART belongs to
 # Bluetooth). systemd-boot adds this one from SMBIOS, in virtual Macs only.
 serial_console="type=11,value=io.systemd.boot.kernel-cmdline-extra=console=ttyS0,,115200"
@@ -71,11 +71,11 @@ EOF
 root_sha="$(shasum -a 256 "$work/root.img" | cut -d' ' -f1)"
 
 cp -c "$image" "$work/disk.img" 2>/dev/null || cp "$image" "$work/disk.img"
-cp "$qemu_share/edk2-i386-vars.fd" "$work/vars.fd"
+cp "$vm_vars" "$work/vars.fd"
 
 boot() {
-  qemu-system-x86_64 -machine q35 -accel tcg -cpu max -smp 4 -m 2048 \
-    -drive "if=pflash,format=raw,readonly=on,file=$qemu_share/edk2-x86_64-code.fd" \
+  qemu-system-x86_64 -machine q35 "${vm_accel[@]}" -smp 4 -m 2048 \
+    -drive "if=pflash,format=raw,readonly=on,file=$vm_code" \
     -drive "if=pflash,format=raw,file=$work/vars.fd" \
     -drive "if=virtio,file=$work/disk.img,format=raw" \
     -nic "user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:$port-:22" \

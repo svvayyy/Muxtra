@@ -15,7 +15,9 @@
 # Without --ready-made, it also builds the ready-made image for Macs without
 # a T2 chip (`muxtra image build --family intel`), another 10 minutes.
 # --keep leaves the throwaway project and image in place.
-# Takes about 45 minutes on Apple Silicon, most of it the rollback test.
+# Takes about 45 minutes on Apple Silicon, most of it the rollback test,
+# where the Intel processor is emulated, and less where it is not (an
+# Intel Mac or Linux with KVM; see vm-common.sh).
 # Needs QEMU and Rust. Every virtual Mac is stopped when its test ends.
 
 set -euo pipefail
@@ -33,12 +35,13 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-command -v qemu-system-x86_64 >/dev/null \
-  || { echo "qemu-system-x86_64 is not on PATH. Install QEMU (brew install qemu) or add its folder to PATH." >&2; exit 1; }
+. "$here/scripts/vm-common.sh"
+echo "Virtual Macs run with QEMU's $vm_accel_name."
 
 # The rollback test writes about 12 GB. When the disk fills up, QEMU pauses
-# the virtual Mac, which looks like a test that hangs forever.
-free_kb="$(df -k "${TMPDIR:-/tmp}" | awk 'NR == 2 {print $4}')"
+# the virtual Mac, which looks like a test that hangs forever. -P keeps
+# each disk on one line, however long its name.
+free_kb="$(df -Pk "${TMPDIR:-/tmp}" | awk 'NR == 2 {print $4}')"
 if [ "$free_kb" -lt $((15 * 1024 * 1024)) ]; then
   echo "Only $((free_kb / 1024 / 1024)) GB free in ${TMPDIR:-/tmp}; the tests need about 15 GB." >&2
   exit 1
@@ -71,7 +74,9 @@ if [ -z "$image" ]; then
   "$MUXTRA" new "$work/project" --starter base --name muxtra-vm-test --mac iMac14,4 \
     --no-password --no-wifi --yes >/dev/null
   cp "$MUXTRA_TEST_KEY.pub" "$work/project/test.pub"
-  sed -i '' -e 's|^ssh_keys *=.*|ssh_keys = ["test.pub"]|' "$work/project/muxtra.toml"
+  # -i.orig works with both macOS's sed and GNU sed.
+  sed -i.orig -e 's|^ssh_keys *=.*|ssh_keys = ["test.pub"]|' "$work/project/muxtra.toml"
+  rm -f "$work/project/muxtra.toml.orig"
   grep -q '^ssh_keys = \["test.pub"\]' "$work/project/muxtra.toml" \
     || { echo "Could not set the test key in muxtra.toml" >&2; exit 1; }
   started=$SECONDS

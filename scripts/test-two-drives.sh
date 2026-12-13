@@ -16,8 +16,8 @@ image="${1:?Usage: scripts/test-two-drives.sh path/to/image.img [ssh user]}"
 user="${2:-me}"
 here="$(cd "$(dirname "$0")/.." && pwd)"
 muxtra="${MUXTRA:-$here/target/release/muxtra}"
+. "$(dirname "$0")/vm-common.sh"
 work="$(mktemp -d "${TMPDIR:-/tmp}/muxtra-two.XXXXXX")"
-qemu_share="$(dirname "$(command -v qemu-system-x86_64)")/../share/qemu"
 # Images have no serial console (on a real Mac that UART belongs to
 # Bluetooth). systemd-boot adds this one from SMBIOS, in virtual Macs only.
 serial_console="type=11,value=io.systemd.boot.kernel-cmdline-extra=console=ttyS0,,115200"
@@ -47,10 +47,10 @@ cp -c "$image" "$work/one.img" 2>/dev/null || cp "$image" "$work/one.img"
 boot_from() {
   local a=1 b=2
   [ "$1" = two ] && { a=2; b=1; }
-  cp "$qemu_share/edk2-i386-vars.fd" "$work/vars.fd"
+  cp "$vm_vars" "$work/vars.fd"
   : >"$work/console.log"
-  qemu-system-x86_64 -machine q35 -accel tcg -cpu max -smp 4 -m 2048 \
-    -drive "if=pflash,format=raw,readonly=on,file=$qemu_share/edk2-x86_64-code.fd" \
+  qemu-system-x86_64 -machine q35 "${vm_accel[@]}" -smp 4 -m 2048 \
+    -drive "if=pflash,format=raw,readonly=on,file=$vm_code" \
     -drive "if=pflash,format=raw,file=$work/vars.fd" \
     -drive "if=none,id=one,file=$work/one.img,format=raw" \
     -device "virtio-blk-pci,drive=one,bootindex=$a" \
