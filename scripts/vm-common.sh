@@ -14,7 +14,9 @@
 # opened, and tcg everywhere else. tcg emulates the Intel processor in
 # software (as on Apple silicon), several times slower. Every timeout in
 # the tests is sized for tcg. MUXTRA_TEST_ACCEL=hvf|kvm|tcg picks one by
-# hand, for example tcg on an Intel Mac to time the slow path.
+# hand, for example tcg on an Intel Mac to time the slow path. It covers
+# the virtual Macs these scripts start themselves; `muxtra build` and
+# `muxtra check` (which some tests run) pick their own.
 #
 # Also checks the tests share (they call the script's own `vm` and `fail`):
 #
@@ -41,16 +43,20 @@ vm_host_arch() {
 }
 
 vm_pick_accel() {
-  local want="${MUXTRA_TEST_ACCEL:-}"
+  local want="${MUXTRA_TEST_ACCEL:-}" built
   if [ -z "$want" ]; then
     want=tcg
+    # What this QEMU was built with: a build without hvf or kvm refuses
+    # to start with it. (Read whole, so an early grep exit cannot fail
+    # the pipe.)
+    built="$(qemu-system-x86_64 -accel help 2>/dev/null || true)"
     case "$(uname -s)/$(vm_host_arch)" in
       Darwin/x86_64)
-        [ "$(sysctl -n kern.hv_support 2>/dev/null)" = 1 ] && want=hvf ;;
+        [ "$(sysctl -n kern.hv_support 2>/dev/null)" = 1 ] && grep -qx hvf <<<"$built" && want=hvf ;;
       Linux/x86_64)
         # Readable and writable: a /dev/kvm that is there but not ours
         # would make QEMU refuse to start.
-        [ -r /dev/kvm ] && [ -w /dev/kvm ] && want=kvm ;;
+        [ -r /dev/kvm ] && [ -w /dev/kvm ] && grep -qx kvm <<<"$built" && want=kvm ;;
     esac
   fi
   case "$want" in
