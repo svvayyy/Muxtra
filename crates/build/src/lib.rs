@@ -912,6 +912,37 @@ mod tests {
     }
 
     #[test]
+    fn wired_links_come_before_wifi() {
+        // Lower metric wins. The same for IPv4 (DHCP) and IPv6 (router
+        // advertisements), in each network file.
+        for (file, metric) in [
+            ("20-ethernet.network", 100),
+            ("30-thunderbolt.network", 200),
+            ("25-wireless.network", 600),
+        ] {
+            let start = BUILDER_SH
+                .find(&format!("network/{file}\" <<'EOF'"))
+                .unwrap_or_else(|| panic!("builder.sh writes {file}"));
+            let body = &BUILDER_SH[start..];
+            let body = &body[..body.find("\nEOF\n").unwrap()];
+            for section in ["[DHCPv4]", "[IPv6AcceptRA]"] {
+                let at = body
+                    .find(section)
+                    .unwrap_or_else(|| panic!("{file} has no {section}"));
+                let next = body[at + 1..]
+                    .find("\n[")
+                    .map_or(body.len(), |n| at + 1 + n);
+                assert!(
+                    body[at..next].contains(&format!("\nRouteMetric={metric}\n"))
+                        || body[at..next].ends_with(&format!("\nRouteMetric={metric}")),
+                    "{file} {section}: {}",
+                    &body[at..next]
+                );
+            }
+        }
+    }
+
+    #[test]
     fn builder_script_markers_match_the_reader() {
         // The CLI reads these markers. Changing them in one place breaks the other.
         assert!(BUILDER_SH.contains("echo \"MUXTRA-STEP $1/$TOTAL_STEPS $2\""));

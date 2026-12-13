@@ -673,6 +673,11 @@ for agent in "${AGENTS[@]}"; do
 done
 
 # Networking: networkd for cables, Avahi so `name.local` works.
+# Wired before Wi-Fi: each kind of link gets its own route metric (lower
+# wins), for the default routes from DHCP and from IPv6 router
+# advertisements alike. Ethernet 100, Thunderbolt 200, Wi-Fi 600. Without
+# them, every link got networkd's 1024, and a Mac with a cable and Wi-Fi
+# could send everything over Wi-Fi.
 install -d "$TARGET/etc/systemd/network"
 if [ "$WITH_ETHERNET" = 1 ]; then
   cat > "$TARGET/etc/systemd/network/20-ethernet.network" <<'EOF'
@@ -681,6 +686,12 @@ Name=en* eth*
 
 [Network]
 DHCP=yes
+
+[DHCPv4]
+RouteMetric=100
+
+[IPv6AcceptRA]
+RouteMetric=100
 EOF
 fi
 if [ "$WITH_THUNDERBOLT" = 1 ]; then
@@ -692,6 +703,12 @@ Name=thunderbolt*
 [Network]
 DHCP=yes
 LinkLocalAddressing=yes
+
+[DHCPv4]
+RouteMetric=200
+
+[IPv6AcceptRA]
+RouteMetric=200
 EOF
 fi
 if [ "$WITH_WIFI" = 1 ]; then
@@ -702,6 +719,12 @@ Name=wl*
 
 [Network]
 DHCP=yes
+
+[DHCPv4]
+RouteMetric=600
+
+[IPv6AcceptRA]
+RouteMetric=600
 EOF
   install -d -m 0700 "$TARGET/var/lib/iwd"
   for i in "${!WIFI_FILES[@]}"; do
