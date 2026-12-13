@@ -22,9 +22,18 @@
 #   9. when the screen turns off is not locked: it is what the image asks
 #      for (10 minutes with no typing, unless its muxtra.toml says
 #      otherwise) from the first start and after an update, and root can
-#      change it (to never, here) while everything else stays locked.
+#      change it (to never, here) while everything else stays locked,
+#  10. what closing the lid does is what the image asks for (nothing,
+#      unless its muxtra.toml asks for sleep), in logind's live settings,
+#      from the first start and after an update; and with "nothing", a lid
+#      that closes (a switch made through /dev/uinput, as a MacBook's lid
+#      looks to Linux) leaves the Mac running.
 #
 #   [MUXTRA_TEST_KEY=~/.ssh/key] scripts/test-locks.sh path/to/build/<name>.img [ssh user]
+#
+# The image must also do nothing when the lid closes (the starters'
+# default); MUXTRA_TEST_LID=suspend,suspend,ignore tests an image built with
+# hardware.sleep_on_lid_close = true instead.
 #
 # The image must lock all three (the starters do). Approvals are signed with
 # MUXTRA_TEST_KEY (or your default key), which the image must accept.
@@ -145,6 +154,26 @@ screen_asked() {
   echo $((minutes * 60))
 }
 
+# What logind does right now when the lid closes: on battery, plugged in,
+# and with another screen plugged in.
+lid() {
+  vm 'for p in HandleLidSwitch HandleLidSwitchExternalPower HandleLidSwitchDocked; do
+        busctl get-property org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager "$p"
+      done' | sed 's/^s "\(.*\)"$/\1/' | paste -sd, -
+}
+# The same, as the image asks for it (its logind drop-in).
+lid_asked() {
+  vm 'test -s /etc/systemd/logind.conf.d/muxtra-lid.conf' || fail "The image has no logind setting for the lid."
+  if vm 'grep -qx HandleLidSwitch=suspend /etc/systemd/logind.conf.d/muxtra-lid.conf'; then
+    echo suspend,suspend,ignore
+  else
+    echo ignore,ignore,ignore
+  fi
+}
+lid_closed() {
+  vm 'busctl get-property org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager LidClosed'
+}
+
 # approval ACTION [KEY]: a one-time approval for the virtual Mac, signed the
 # way `muxtra update` and `muxtra unlock` sign one.
 approval() {
@@ -170,6 +199,12 @@ grep -qx ro <<<"$(vm 'findmnt -no OPTIONS /boot/efi' | tr ',' '\n')" || fail "/b
 asked="$(screen_asked)"
 echo "The screen turns off after $asked s with no typing (0: never)."
 [ "$(screen_off)" = "$asked" ] || fail "The screen should turn off after $asked s with no typing, but Linux says $(screen_off) s."
+# What the image was built to do, from outside it: not read from the image,
+# so a build that writes the wrong thing fails here.
+lid_want="${MUXTRA_TEST_LID:-ignore,ignore,ignore}"
+echo "Closing the lid: $lid_want (on battery, plugged in, with another screen)."
+[ "$(lid_asked)" = "$lid_want" ] || fail "The image's logind setting does $(lid_asked) when the lid closes, not $lid_want."
+[ "$(lid)" = "$lid_want" ] || fail "logind should do $lid_want when the lid closes, but does $(lid)."
 
 say "2. Root cannot change them with the usual tools"
 before="$(initrd_sha)"
@@ -352,6 +387,69 @@ vm 'echo 61 | sudo -n tee /etc/muxtra/screen-off-minutes >/dev/null && sudo -n s
 [ "$(screen_off)" = 600 ] || fail "A screen-off time that cannot be should mean the usual 600 s, but Linux says $(screen_off) s."
 vm 'sudo -n rm /etc/muxtra/screen-off-minutes && sudo -n systemctl restart muxtra-screen-off.service'
 [ "$(screen_off)" = 600 ] || fail "Without the file the screen should turn off after 600 s, but Linux says $(screen_off) s."
+expect_held
+
+say "10. Closing the lid"
+# Slot B is the update: it brings its own lid setting with it.
+[ "$(lid_asked)" = "$lid_want" ] || fail "The update asks for another lid setting than the image it was made from."
+[ "$(lid)" = "$lid_want" ] || fail "After the update logind should do $lid_want when the lid closes, but does $(lid)."
+case " $(vm 'cat /proc/cmdline') " in
+  *" mem_sleep_default="*|*" nohibernate"*|*" acpi_sleep="*) fail "The kernel command line changes sleep: $(vm 'cat /proc/cmdline')" ;;
+esac
+if [ "$lid_want" = ignore,ignore,ignore ]; then
+  # A lid switch, made the way the kernel makes a MacBook's (an input
+  # device with the SW_LID switch). It stays closed until the test is done
+  # looking (/tmp/muxtra-lid.open), or two minutes at most.
+  # Perl is in every Debian system; nothing is added to the image for it.
+  vm 'cat >/tmp/muxtra-lid.pl' <<'PERL'
+use strict;
+open(my $fh, "+<", "/dev/uinput") or die "Cannot open /dev/uinput: $!\n";
+sub io { ioctl($fh, $_[0], $_[1]) or die sprintf("ioctl 0x%x: %s\n", $_[0], $!); }
+io(0x40045564, 5);                      # UI_SET_EVBIT EV_SW
+io(0x4004556d, 0);                      # UI_SET_SWBIT SW_LID
+io(0x405c5503, pack("S4 a80 L", 6, 0x1d6b, 0x4c1d, 1, "Muxtra test lid", 0));  # UI_DEV_SETUP
+io(0x5501, 0);                          # UI_DEV_CREATE
+sub lid { syswrite($fh, pack("q q S S l", 0, 0, 5, 0, $_[0]) . pack("q q S S l", 0, 0, 0, 0, 0)) == 48 or die "write: $!\n"; }
+sleep 5;
+lid(1);
+for (1 .. 120) { last if -e "/tmp/muxtra-lid.open"; sleep 1; }
+lid(0);
+sleep 2;
+io(0x5502, 0);                          # UI_DEV_DESTROY
+PERL
+  vm 'rm -f /tmp/muxtra-lid.open; sudo -n modprobe uinput' || fail "The uinput module is missing."
+  id="$(boot_id)"
+  since="$(vm 'date +%s')"
+  vm 'sudo -n systemd-run --quiet --collect --unit muxtra-test-lid perl /tmp/muxtra-lid.pl' \
+    || fail "Could not start the test lid."
+  until=$((SECONDS + 20))
+  until [ "$(lid_closed)" = "b true" ]; do
+    [ $SECONDS -lt $until ] || { vm 'sudo -n journalctl -u muxtra-test-lid -u systemd-logind --no-pager -n 20' || true; fail "logind never saw the test lid close."; }
+    sleep 1
+  done
+  echo "The lid is closed."
+  sleep 8
+  # Still here, the same start, and nothing went to sleep.
+  [ "$(boot_id)" = "$id" ] || fail "The Mac restarted when the lid closed."
+  [ "$(lid_closed)" = "b true" ] || fail "The lid should still be closed."
+  [ "$(vm 'systemctl is-system-running')" = running ] || fail "Something stopped when the lid closed."
+  vm 'touch /tmp/muxtra-lid.open'
+  until=$((SECONDS + 30))
+  until [ "$(lid_closed)" = "b false" ]; do
+    [ $SECONDS -lt $until ] || fail "logind never saw the test lid open."
+    sleep 1
+  done
+  log="$(vm "sudo -n journalctl -b --since @$since --no-pager -o cat")"
+  grep -qx 'Lid closed.' <<<"$log" || fail "logind did not log the lid closing."
+  grep -qx 'Lid opened.' <<<"$log" || fail "logind did not log the lid opening."
+  if grep -E 'Suspending|Hibernating|suspend entry|Powering off|Rebooting' <<<"$log"; then
+    fail "Closing the lid tried to put the Mac to sleep or turn it off."
+  fi
+  vm 'rm -f /tmp/muxtra-lid.pl /tmp/muxtra-lid.open'
+  echo "Closing the lid did nothing, and the Mac kept running."
+else
+  echo "This image asks for sleep when the lid closes; a virtual Mac cannot wake from it, so no lid is closed here."
+fi
 expect_held
 
 say "Locks hold, unlock and come back as they should"
